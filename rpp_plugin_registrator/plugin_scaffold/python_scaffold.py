@@ -316,7 +316,7 @@ def create_adapter_client_methods_string_with_type_alisases_and_imports(
 
 
 def generate_python_lifecycle_state_codec(description: PluginTypeInfo) -> str:
-    """Generate the adapter-private typed bridge for runtime state handover."""
+    """Bridge a generic RPC envelope to the plugin's declared lifecycle-state type."""
     state = description.info.get("LifecycleState")
     if state is None:
         return '''def decode_lifecycle_state__(self, schema_id, payload):
@@ -326,7 +326,7 @@ def generate_python_lifecycle_state_codec(description: PluginTypeInfo) -> str:
 
     def encode_lifecycle_state__(self, state, wire):
         if state is not None:
-            return CallbackResult.failure("This plugin does not provide lifecycle state")
+            return CallbackResult.failure("This plugin does not accept lifecycle state")
         wire.schemaId = 0
         return CallbackResult()'''
 
@@ -355,6 +355,7 @@ def generate_python_lifecycle_state_codec(description: PluginTypeInfo) -> str:
         wire.payload.as_struct(self._lifecycle_state_schema__()).from_dict(state.as_dict())
         return CallbackResult()'''
 
+
 def generate_plugin_adapter_client(
         description: PluginTypeInfo, scaffolded_file_path: Path) -> None:
     """Generate a Python class for the plugin adapter client based on the description."""
@@ -367,14 +368,10 @@ def generate_plugin_adapter_client(
             description, imports)
     state = description.info.get("LifecycleState")
     activation_argument = ""
-    deactivation_type = "CallbackResult"
-    failure = 'CallbackResult.failure("Remote lifecycle control is not supported yet")'
-    deactivation_result = failure
+    failure = 'CallbackResult.failure("Remote lifecycle callbacks must be invoked through the runtime")'
     if state is not None:
         state_name = parse_field_type(state, lib_name, imports)
         activation_argument = f", state: {state_name} | None = None"
-        deactivation_type = f"DeactivationResult[{state_name}]"
-        deactivation_result = f"DeactivationResult({failure})"
     lifecycle_codec = generate_python_lifecycle_state_codec(description)
     type_aliases_str = "\n    ".join(type_aliases) if type_aliases else ""
     file_name = Path(f"{description.info['SourceFile']}").name
@@ -390,7 +387,7 @@ from rpp_py.adapter_info import AdapterClientParams, AdapterClientInfo
 from rpp_py.logger import RppLogger
 from rpp_plugin_types.{lib_name}.{class_name} import {class_name}
 from rpp_py.plugin_runtime import RuntimeConstants
-from rpp_py.lifecycle import CallbackResult, DeactivationResult
+from rpp_py.lifecycle import CallbackResult
 import asyncio
 {imports_str}
 
@@ -417,8 +414,8 @@ class {class_name}_AdapterClient({class_name}):
     def on_activate(self{activation_argument}) -> CallbackResult:
         return {failure}
 
-    def on_deactivate(self) -> {deactivation_type}:
-        return {deactivation_result}
+    def on_deactivate(self) -> CallbackResult:
+        return {failure}
 
     def __init__(self, logger: RppLogger | None = None):
         self._adapter_client_params: AdapterClientParams = None
@@ -562,6 +559,7 @@ class {class_name}_AdapterClient({class_name}):
         self._owned_component_call_executor = None
         self._caller_loop = None
 
+
     {lifecycle_codec}
 
     {methods_str}
@@ -583,10 +581,10 @@ def generate_plugin_adapter_server(description: PluginTypeInfo, scaffolded_file_
         create_adapter_server_methods_string_with_type_alisases_and_imports(description, imports)
     if description.info.get("LifecycleState") is not None:
         parse_field_type(description.info["LifecycleState"], lib_name, imports)
+    lifecycle_codec = generate_python_lifecycle_state_codec(description)
     type_aliases_str = "\n    ".join(type_aliases) if type_aliases else ""
     file_name = Path(f"{description.info['SourceFile']}").name
     imports_str = "\n".join(imports)
-    lifecycle_codec = generate_python_lifecycle_state_codec(description)
 
     content = f'''
 
@@ -686,10 +684,11 @@ def generate_plugin_class(description: PluginTypeInfo, output_path: Path) -> Non
         lifecycle_methods = f'''
     HANDOVER_STATE_TYPE = {state_name}
 
+    # The application constructs this state before activation.
     def on_activate(self, state: {state_name} | None = None) -> CallbackResult:
         raise NotImplementedError("Implement activation for this stateful plugin type.")
 
-    def on_deactivate(self) -> DeactivationResult[{state_name}]:
+    def on_deactivate(self) -> CallbackResult:
         raise NotImplementedError("Implement deactivation for this stateful plugin type.")
 '''
     type_aliases_str = "\n    ".join(type_aliases) if type_aliases else ""
@@ -698,7 +697,7 @@ def generate_plugin_class(description: PluginTypeInfo, output_path: Path) -> Non
 from typing import List, Dict, Any, Tuple
 from rpp_py.plugin import Plugin
 from rpp_py.context import ComponentContext
-from rpp_py.lifecycle import CallbackResult, DeactivationResult
+from rpp_py.lifecycle import CallbackResult
 import inspect
 {imports_str}
 

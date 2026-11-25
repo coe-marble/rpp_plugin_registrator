@@ -754,7 +754,7 @@ interface TestType1 $Anot.plugin("test") {
 
         capnp_h_file = capnp_autogen_path / "MockControllerPlugin.capnp.h"
         content = capnp_h_file.read_text(encoding="utf-8")
-        assert '#include "capnp_gen/secondlib/supporting_struct.capnp.h"' in content
+        assert '#include "../secondlib/supporting_struct.capnp.h"' in content
 
 
         loaded = gen_source_file.read_text(encoding="utf-8")

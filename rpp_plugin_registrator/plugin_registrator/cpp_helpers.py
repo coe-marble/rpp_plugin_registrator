@@ -54,14 +54,14 @@ def get_dependency_source_files_for_compilation(plugin_type_library: str, depend
     interfaces = get_app_interfaces_path()
     capnp_generated_dir = Path(interfaces) / "cpp" / "capnp_gen" / plugin_type_library
 
-    files = [str(f) for f in capnp_generated_dir.glob("*.c++") if f.is_file()]
+    files = [str(f) for f in sorted(capnp_generated_dir.rglob("*.c++")) if f.is_file()]
     files += [str(RPP_CPP_PATH / "src" / "plugin_runtime.capnp.c++")]
     for dep in dependencies:
         lib_name, file_name = dep
         potential_file = Path(interfaces) / "cpp" / "capnp_gen" / lib_name / f"{file_name}.c++"
         if potential_file.exists():
             files.append(str(potential_file))
-    return files
+    return list(dict.fromkeys(files))
 
 
 def register_cpp_plugin_type_source() -> str:

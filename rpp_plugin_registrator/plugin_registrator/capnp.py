@@ -9,6 +9,7 @@ from rpp_plugin_registrator.registry_config import \
     get_app_capnp_interfaces_path
 
 from rpp_plugin_registrator.plugin_descriptors.capnp import overwrite_capnp_schema_id
+from rpp_plugin_registrator.schema_paths import relative_registered_imports, schema_relative_path
 from rpp_plugin_registrator.plugin_descriptors.core import PluginTypeRegisterData, PluginTypeRegistrationResult
 
 
@@ -41,12 +42,13 @@ def register_capnp_plugin_type(
     interfaces_path = get_app_capnp_interfaces_path()
     lib_interfaces_path = Path(interfaces_path) / info.get("Library")
 
-    file_name = Path(info.get("SourceFile")).name
+    file_name = schema_relative_path(info["SourceFile"], info["Library"])
 
     if not lib_interfaces_path.exists():
         lib_interfaces_path.mkdir(parents=True, exist_ok=True)
 
     destination_file_path = lib_interfaces_path / file_name
+    destination_file_path.parent.mkdir(parents=True, exist_ok=True)
     if destination_file_path.exists() and not override:
         existing_text = destination_file_path.read_text(encoding="utf-8")
         existing_id = read_capnp_schema_id(existing_text)
@@ -77,14 +79,12 @@ def register_capnp_plugin_type(
 
     source_text_override = set_capnp_to_namespace(
             source_text_override, new_id, f"schema::{info.get('Library')}")
-
-
-
+    source_text_override = relative_registered_imports(source_text_override, destination_file_path)
     destination_file_path.write_text(source_text_override, encoding="utf-8")
 
     # for capnp compile command, it is necessary to generate
     # a symlink to the library inside the library so library can be found by capnp compiler
-    destination_lib_path = destination_file_path.parent
+    destination_lib_path = lib_interfaces_path
     symlink_path = destination_lib_path / info.get("Library")
     if not symlink_path.exists():
         symlink_path.symlink_to(destination_lib_path, target_is_directory=True)
@@ -102,7 +102,7 @@ def unregister_capnp_plugin_type(plugin_info: Dict[str, Any]) -> None:
     interfaces_path = get_app_capnp_interfaces_path()
     lib_interfaces_path = Path(interfaces_path) / plugin_info.get("Library")
 
-    file_name = Path(plugin_info.get("SourceFile")).name
+    file_name = schema_relative_path(plugin_info["SourceFile"], plugin_info["Library"])
     destination_file_path = lib_interfaces_path / file_name
 
     if destination_file_path.exists():

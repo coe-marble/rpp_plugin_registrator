@@ -7,6 +7,7 @@ from string import Template
 from typing import Dict
 
 from rpp_plugin_registrator.plugin_descriptors.core import PluginTypeInfo, StructInfo, TypeInfo
+from rpp_plugin_registrator.schema_paths import schema_relative_path
 
 from .scaffold_capnp_stubs import scaffold_capnp_stubs
 
@@ -51,8 +52,8 @@ def parse_type_name_from_type_info(type_info: TypeInfo,
     elif type_info["Kind"] == "struct":
         capnp_type_display_name = type_info.get("CapnpTypeDisplayName", "")
         splits = capnp_type_display_name.split('/')
-        if len(splits) > 2:
-            raise ValueError(f"Invalid Cap'n Proto type display name: {capnp_type_display_name}")
+        # Imports can live below a library's common/reference/etc. directories.
+        # The leading path component is still the C++ library namespace.
         if len(splits) == 1:
             library_name = lib_name
         else:
@@ -222,9 +223,8 @@ def generate_methods_for_foreign_language_adapter_server(lib_name: str, class_na
         _, return_type = create_function_prototype(method)
         method_name = method["Name"]
 
-        method_name_capital = to_pascal_case(method_name)
-        method_name_capital = method_name_capital[0].upper() + method_name_capital[1:]
-
+        # Cap'n Proto capitalizes the first character and preserves underscores.
+        method_name_capital = adapt_capnp_field_name(method_name)
         context_type = f"{method_name_capital}Context"
 
         body_lines = []
@@ -298,6 +298,7 @@ def generate_plugin_type_hpp(description: PluginTypeInfo, output_path: Path) -> 
 
     content = f'''#pragma once
 #include <string>
+#include <tuple>
 #include "rpp_cpp/plugin.hpp"
 #include "rpp_cpp/context.hpp"
 #include "map"
@@ -347,7 +348,7 @@ public:
 
 
 def generate_lifecycle_state_adapter_code(description: PluginTypeInfo) -> str:
-    """Generate the adapter-only typed AnyPointer bridge for an annotated state."""
+    """Bridge a generic RPC envelope to the plugin's declared lifecycle-state type."""
     state = description.info.get("LifecycleState")
     if state is None:
         return ""
@@ -364,8 +365,8 @@ def generate_lifecycle_state_adapter_code(description: PluginTypeInfo) -> str:
             state = rpp::HandoverState{{}};
             return {{}};
         }}
-        if (schema_id != static_cast<uint64_t>({schema_id})) {{
-            return rpp::CallbackResult::failure("Unexpected lifecycle state schema ID");
+        if (schema_id != static_cast<uint64_t>({schema_id}) || payload.isNull()) {{
+            return rpp::CallbackResult::failure("Unexpected or missing lifecycle state payload");
         }}
         state = rpp::HandoverState({wrapper_type}::from_wire(payload.getAs<{capnp_type}>()));
         return {{}};
@@ -376,7 +377,6 @@ def generate_lifecycle_state_adapter_code(description: PluginTypeInfo) -> str:
         capnp::AnyPointer::Builder payload) const override {{
         if (!state.has_value()) {{
             schema_id = 0;
-            (void)payload;
             return {{}};
         }}
         if (!state.holds<{wrapper_type}>()) {{
@@ -396,12 +396,9 @@ def generate_plugin_type_foreign_language_adapter_client_hpp(description: Plugin
     lib_name = description.info["Library"]
 
     methods_string = generate_methods_for_foreign_language_adapter_client(description.info["Methods"])
-    lifecycle_state_codec = generate_lifecycle_state_adapter_code(description)
     stateful = description.info.get("LifecycleState") is not None
     activation_argument = "const std::optional<HandoverState::Const> &" if stateful else ""
-    deactivation_type = "rpp::DeactivationResult<HandoverState::Const>" if stateful else "rpp::CallbackResult"
-    failure = 'rpp::CallbackResult::failure("Remote lifecycle control is not supported yet")'
-    deactivation_result = "{" + failure + ", std::nullopt}" if stateful else failure
+    failure = 'rpp::CallbackResult::failure("Remote lifecycle callbacks must be invoked through the runtime")'
     lifecycle_callbacks = f'''
     rpp::CallbackResult on_configure(const rpp::ComponentContext &) override {{
         return {failure};
@@ -415,8 +412,8 @@ def generate_plugin_type_foreign_language_adapter_client_hpp(description: Plugin
         return {failure};
     }}
 
-    {deactivation_type} on_deactivate() override {{
-        return {deactivation_result};
+    rpp::CallbackResult on_deactivate() override {{
+        return {failure};
     }}
 '''
 
@@ -425,10 +422,11 @@ def generate_plugin_type_foreign_language_adapter_client_hpp(description: Plugin
         lib_name=lib_name,
         class_name=class_name,
         plugin_type_name=plugin_type_name,
-        generated_h=Path(description.register_data.registry_plugin_type_file).name + ".h",
+        generated_h=schema_relative_path(
+            description.register_data.registry_plugin_type_file, lib_name).as_posix() + ".h",
         methods_string=methods_string,
         lifecycle_callbacks=lifecycle_callbacks,
-        lifecycle_state_codec=lifecycle_state_codec,
+        lifecycle_state_codec=generate_lifecycle_state_adapter_code(description),
     )
 
     if output_path.is_dir():
@@ -450,16 +448,16 @@ def generate_plugin_type_foreign_language_adapter_server_hpp(description: Plugin
         class_name,
         description.info["Methods"],
     )
-    lifecycle_state_codec = generate_lifecycle_state_adapter_code(description)
 
     content = _render_template(
         server_template.SOURCE_TEMPLATE,
         lib_name=lib_name,
         class_name=class_name,
         plugin_type_name=plugin_type_name,
-        generated_h=Path(description.register_data.registry_plugin_type_file).name + ".h",
+        generated_h=schema_relative_path(
+            description.register_data.registry_plugin_type_file, lib_name).as_posix() + ".h",
         methods_string=methods_string,
-        lifecycle_state_codec=lifecycle_state_codec,
+        lifecycle_state_codec=generate_lifecycle_state_adapter_code(description),
     )
 
     if output_path.is_dir():
@@ -531,7 +529,7 @@ def make_as_struct_method_string(struct_name : str,
 def scaffold_structs(structs: Dict[str, StructInfo],
         registry_plugin_type_file: str, lib_name: str, output_path: Path) -> None:
 
-    generated_h_name = Path(registry_plugin_type_file).name + ".h"
+    generated_h_name = schema_relative_path(registry_plugin_type_file, lib_name).as_posix() + ".h"
 
     for struct_name, struct in structs.items():
         struct_file_name = f"{struct_name}.hpp"
@@ -548,6 +546,7 @@ def scaffold_structs(structs: Dict[str, StructInfo],
         include_types_str = "\n".join(include_types)
 
         content = f'''#pragma once
+#include <rpp_cpp/list_definitions.hpp>
 #include <string>
 #include <vector>
 #include <map>
@@ -587,7 +586,11 @@ struct {struct_name}_Native {{
                 else:
                     content += f"    {field_type} {field_name};\n"
 
-        content += "};\n" # end of Native struct definition
+        content += f'\n    static constexpr const char* struct_name() noexcept {{ return "{struct_name}"; }}\n'
+        content += "    template<typename Visitor>\n    void reflect(Visitor&& visitor) {\n"
+        for field in struct.fields:
+            content += f'        visitor("{field.name}", {field.name});\n'
+        content += "    }\n};\n"
 
         content += f'''
 

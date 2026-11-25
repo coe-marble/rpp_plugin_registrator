@@ -3,8 +3,23 @@ import pytest
 from rpp_plugin_registrator.plugin_descriptors.core import FieldInfo, StructInfo, TypeInfo
 from rpp_plugin_registrator.plugin_scaffold.cpp_scaffold import (
     generate_methods_for_foreign_language_adapter_client,
+    generate_methods_for_foreign_language_adapter_server,
     scaffold_structs,
 )
+
+
+@pytest.mark.parametrize("method_name, context_name", [
+    ("commandMap", "CommandMapContext"),
+    ("feedbackMap", "FeedbackMapContext"),
+    ("read_state", "Read_stateContext"),
+])
+def test_generated_adapter_server_preserves_rpc_context_names(method_name, context_name):
+    methods = [{"Name": method_name, "Params": [], "Results": []}]
+
+    generated = generate_methods_for_foreign_language_adapter_server(
+        "rpp_interfaces", "ActuationMapper", methods)
+
+    assert f"{method_name}({context_name}" in generated
 
 
 def test_generated_adapter_client_captures_noncopyable_parameters_by_reference():
@@ -69,6 +84,7 @@ def test_struct_const_scaffold_propagates_response_lifetime(tmp_path):
     scaffold_structs({envelope.name: envelope}, "state.capnp", "rpp_testing", tmp_path)
 
     header = (tmp_path / "cpp/rpp_schema/rpp_testing/StateEnvelope.hpp").read_text()
+    assert "#include <rpp_cpp/list_definitions.hpp>" in header
     assert "std::shared_ptr<void> message_lifetime_;" in header
     assert "std::shared_ptr<void> lifetime = nullptr" in header
     assert "message_lifetime_(std::move(lifetime))" in header

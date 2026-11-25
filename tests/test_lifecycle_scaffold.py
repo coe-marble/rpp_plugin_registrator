@@ -115,7 +115,7 @@ def test_generated_python_callbacks_and_dispatch(schema, tmp_path, monkeypatch, 
         assert base().cleanup().success
         assert list(inspect.signature(base.on_activate).parameters) == (
             ["self", "state"] if stateful else ["self"])
-        from rpp_py.lifecycle import CallbackResult, DeactivationResult
+        from rpp_py.lifecycle import CallbackResult
         if stateful:
             from rpp_schema.lifecycle_fixture.Estimate import Estimate
 
@@ -125,16 +125,17 @@ def test_generated_python_callbacks_and_dispatch(schema, tmp_path, monkeypatch, 
                     return CallbackResult()
 
                 def on_deactivate(self):
-                    return DeactivationResult(state=self.estimate)
+                    return CallbackResult()
 
             plugin = Implementation()
             incoming = Estimate(position=[1.0])
             plugin.activate_state(incoming)
             incoming.position.append(2.0)
-            assert plugin.deactivate_state().state.position == [1.0]
+            assert plugin.estimate.position == [1.0]
+            assert plugin.deactivate_state().success
         else:
             assert base().activate_state().success
-            assert base().deactivate_state().state is None
+            assert base().deactivate_state().success
 
         # A remote adapter must not report a local no-op as successful control
         # of the hosted plugin. Stateful adapters must supply concrete callbacks.
@@ -191,7 +192,7 @@ struct Estimate {
 ''')
         callbacks = '''
     rpp::CallbackResult on_activate(const std::optional<HandoverState::Const> &) override {return {};}
-    rpp::DeactivationResult<HandoverState::Const> on_deactivate() override {return {};}
+    rpp::CallbackResult on_deactivate() override {return {};}
 '''
     else:
         callbacks = '''
@@ -259,7 +260,7 @@ int main() {
     if (client.cleanup().success) {return 1;}
     if (client.activate_state().success) {return 2;}
     auto stopped = client.deactivate_state();
-    if (stopped.result.success || stopped.state.has_value()) {return 3;}
+    if (stopped.success) {return 3;}
     return 0;
 }
 ''')

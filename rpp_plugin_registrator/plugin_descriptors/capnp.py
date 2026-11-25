@@ -4,12 +4,14 @@ import re, secrets
 from dataclasses import replace
 from pathlib import Path
 import subprocess
+from tempfile import NamedTemporaryFile
 from typing import Any, Dict, Optional, Tuple
 from xml.dom.minidom import TypeInfo
 
 import capnp
 
 from ..registry_config import get_app_capnp_interfaces_path
+from ..schema_paths import relative_registered_imports
 
 from .core import (
     FieldInfo,
@@ -66,8 +68,8 @@ def check_if_capnp_type_is_plugin(plugin_type) -> bool:
 
 def parse_dependency(lib_and_file_name: str) -> Tuple[str, str] | None:
     if '/' in lib_and_file_name:
-        lib_name, file_name = lib_and_file_name.split('/')
-        return lib_name, Path(file_name).name
+        lib_name, file_name = lib_and_file_name.split('/', 1)
+        return lib_name, file_name
     return None
 
 def _type_needs_resolved_schema(plugin_type: Dict[str, Any]) -> bool:
@@ -220,17 +222,39 @@ def build_interface_description(server_instance,
         methods=methods_info
     )
 
+def _load_capnp_schema(path: Path, use_global_parser: bool):
+    imports = ["/usr/local/include", "/usr/include"]
+    # Validate before loading because pycapnp can abort on invalid imports.
+    subprocess.check_output(["capnp", "compile", "-o-", str(path)], stderr=subprocess.PIPE)
+    if use_global_parser:
+        return capnp.load(str(path), imports=imports)
+    parser = capnp.SchemaParser()
+    return parser, parser.load(str(path), imports=imports)
+
+
 def load_capnp_schema_from_file(source_file: Path,
         relative_to_source: bool,
         with_random_schema_id: bool = True,
         use_global_parser: bool = False):
-
-    import capnp
-
     if relative_to_source:
         root_dir = source_file.parent.parent
     else:
         root_dir = get_app_capnp_interfaces_path()
+        if source_file.absolute().is_relative_to(root_dir.absolute()):
+            source_text = read_text(source_file)
+            resolved_text = relative_registered_imports(source_text, source_file)
+            if not with_random_schema_id and resolved_text == source_text:
+                return _load_capnp_schema(source_file, use_global_parser)
+            if with_random_schema_id:
+                resolved_text, _ = overwrite_capnp_schema_id(resolved_text)
+            # Older registrations use library-prefixed imports. Normalize a copy
+            # next to the original so relative imports retain their context.
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".capnp", dir=source_file.parent,
+            ) as temporary:
+                temporary.write(resolved_text)
+                temporary.flush()
+                return _load_capnp_schema(Path(temporary.name), use_global_parser)
 
     dir_created = False
     if not root_dir.exists():
@@ -247,14 +271,7 @@ def load_capnp_schema_from_file(source_file: Path,
             source_text_new_id = source_text
 
         new_tmp_file.write_text(source_text_new_id, encoding="utf-8")
-        system_paths_for_capnp_imports = ["/usr/local/include", "/usr/include"]
-        check = subprocess.check_output(
-                ["capnp", "compile", "-o-", str(new_tmp_file)], stderr=subprocess.PIPE)
-        if use_global_parser:
-            return capnp.load(str(new_tmp_file), imports=system_paths_for_capnp_imports)
-        else:
-            parser = capnp.SchemaParser()
-            return parser, parser.load(str(new_tmp_file), imports=system_paths_for_capnp_imports)
+        return _load_capnp_schema(new_tmp_file, use_global_parser)
     finally:
         if new_tmp_file.exists():
             new_tmp_file.unlink()
