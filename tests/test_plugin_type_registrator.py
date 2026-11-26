@@ -1,15 +1,16 @@
 import json
 from re import sub
 import sys
+import subprocess
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-import subprocess
+from unittest.mock import MagicMock
 import pytest
 
 from rpp_plugin_registrator.library_manager import LibraryManager
 from rpp_plugin_registrator.library_registration_status import compute_library_registration_status
-from rpp_plugin_registrator.plugin_registrator.cpp import get_tmp_dir_for_compilation
+from rpp_plugin_registrator.plugin_registrator import cpp as cpp_registrator
 import rpp_plugin_registrator.plugin_type_registrator as registry_api
 from rpp_plugin_registrator import registry_config as rp
 
@@ -177,6 +178,14 @@ interface {class_name} $Anot.plugin("{plugin_name}"){{
                 rpp_library_path = paths["libraries"] / "common_plugins"
                 assert (rpp_library_path / "package.json").exists()
                 assert (rpp_library_path / "plugins.json").exists()
+                source_declarations = json.loads(
+                    (rpp_library_path / "plugins.json").read_text(encoding="utf-8"))
+                assert {entry["Path"] for entry in source_declarations["PluginTypes"]} == {
+                    "plugin_types/anot.capnp", "plugin_types/Controller.capnp", "plugin_types/Estimator.capnp"}
+                for source in common_plugins_dir.glob("*.capnp"):
+                    assert (rpp_library_path / "plugin_types" / source.name).read_bytes() == source.read_bytes()
+                for entry in registry_payload["PluginTypes"].values():
+                    assert Path(entry["SourceFile"]).parent == rpp_library_path / "plugin_types"
 
                 manifest_path = rp.get_app_library_manifest_path_json("common_plugins")
                 assert manifest_path.exists()
@@ -203,14 +212,48 @@ interface {class_name} $Anot.plugin("{plugin_name}"){{
                 registry_payload_second = registry_api.load_registry()
                 assert sorted(registry_payload_second["PluginTypes"].keys()) == sorted(registry_payload["PluginTypes"].keys())
 
-    def test_ensure_rpp_layout_does_not_mark_success_when_manifest_write_fails(self, monkeypatch):
+    @pytest.mark.parametrize("init_anot_only", [False, True])
+    def test_ensure_rpp_layout_records_version_for_supporting_schema_library(
+            self, monkeypatch, tmp_path, init_anot_only):
+        monkeypatch.setattr(registry_api, "current_registrator_version", lambda: "0.2.0")
+        bundled = tmp_path / "common_only"
+        self._write_capnp_anot_source(bundled / "anot.capnp")
+        (bundled / "msgs.capnp").write_text(
+            "@0xbbbb000000000001;\nstruct Value { number @0 :Float64; }\n",
+            encoding="utf-8")
+        with self._temp_rpp_home(tmp_path / ".rpp") as home:
+            unrelated = rp.get_app_library_manifest_path_json("unrelated")
+            unrelated.parent.mkdir(parents=True)
+            unrelated.write_text(json.dumps({
+                "Library": "unrelated", rp.LIBRARY_REGISTRATOR_VERSION_KEY: "0.1.0"}),
+                encoding="utf-8")
+
+            assert registry_api.ensure_rpp_layout(
+                common_plugins_dir=bundled, init_anot_only=init_anot_only) == []
+
+            manifest = registry_api.load_json(rp.get_app_library_manifest_path_json("common_only"))
+            assert manifest[rp.LIBRARY_REGISTRATOR_VERSION_KEY] == "0.2.0"
+            assert manifest["PluginTypes"] == {}
+            marker = registry_api.load_json(home / rp.INITIALIZED_MARKER_FILENAME)
+            assert marker["Initialized"]
+            assert marker["InitializedPlugins"] == []
+            sources = registry_api.load_json(home / "libraries/common_only/plugins.json")["PluginTypes"]
+            expected_sources = {"plugin_types/anot.capnp"}
+            if not init_anot_only:
+                expected_sources.add("plugin_types/msgs.capnp")
+            assert {entry["Path"] for entry in sources} == expected_sources
+            assert registry_api.load_json(unrelated)[rp.LIBRARY_REGISTRATOR_VERSION_KEY] == "0.1.0"
+
+    @pytest.mark.parametrize("with_plugin", [False, True])
+    def test_ensure_rpp_layout_does_not_mark_success_when_manifest_write_fails(self, monkeypatch, with_plugin):
         with tempfile.TemporaryDirectory() as td:
             temp_root = Path(td)
             common_plugins_dir = temp_root / "common_plugins"
             self._write_capnp_anot_source(common_plugins_dir / "anot.capnp")
-            self._write_capnp_plugin_source(
-                common_plugins_dir / "Controller.capnp", "Controller", "ctl", "controller",
-                anot_library_name="common_plugins", id="4")
+            if with_plugin:
+                self._write_capnp_plugin_source(
+                    common_plugins_dir / "Controller.capnp", "Controller", "ctl", "controller",
+                    anot_library_name="common_plugins", id="4")
             write_json = registry_api.write_json
 
             def fail_registration_manifest(path, payload, *args, **kwargs):
@@ -625,31 +668,47 @@ interface TestType1 $Anot.plugin("test") {
         source_path.parent.mkdir(parents=True, exist_ok=True)
         source_path.write_text(self.plugin_type_src1(), encoding="utf-8")
 
-        def create_so_file():
-            class_name = "MockControllerPlugin"
-            hpp_source_file = rp.get_app_interfaces_path() / "cpp" / "rpp_plugin_types" / "testlib" / f"{class_name}.hpp"
-            capnp_dir = rp.get_app_interfaces_path() / "cpp" / "capnp_gen" / 'testlib'
-            tmp_out_dir = get_tmp_dir_for_compilation(str(hpp_source_file), class_name)
-            path = tmp_out_dir / f"{class_name}.so"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("dummy shared object content", encoding="utf-8")
-            gen_source_path = capnp_dir / f"{class_name}.capnp.h"
-            gen_source_path.parent.mkdir(parents=True, exist_ok=True)
-            gen_source_path.write_text("dummy generated source content", encoding="utf-8")
-            return subprocess.CompletedProcess(args=[], returncode=0)
+        class_name = "MockControllerPlugin"
+        interface_header = self.cpp_scaffold_path / "rpp_plugin_types" / "testlib" / f"{class_name}.hpp"
+        wrapper_file = cpp_registrator.get_tmp_dir_for_compilation(interface_header, class_name) / f"{class_name}__.cpp"
+        compiler_invocations = []
+        original_popen = subprocess.Popen
 
-        monkeypatch.setattr(
-            subprocess,
-            "run",
-            lambda *args, **kwargs: create_so_file(),
-        )
+        def start_process(command, *args, **kwargs):
+            # Cap'n Proto generation still runs normally through subprocess.run.
+            if Path(command[0]).name not in {"g++", "cl"}:
+                return original_popen(command, *args, **kwargs)
 
+            compiler_invocations.append((list(command), wrapper_file.read_text(encoding="utf-8")))
+            shared_library = Path(command[command.index("-o") + 1])
+            shared_library.write_text("dummy shared object content", encoding="utf-8")
+            process = MagicMock()
+            process.__enter__.return_value = process
+            process.stdout = iter(())
+            process.wait.return_value = 0
+            return process
+
+        # Exercise wrapper generation and command construction; stub only the compiler process.
+        monkeypatch.setattr(subprocess, "Popen", start_process)
 
         entries = registry_api.register_plugin_type_from_source(
             source_path,
             library="testlib",
         )
         entry = entries[0] if isinstance(entries, list) else entries
+
+        assert len(compiler_invocations) == 1
+        compile_command, wrapper_source = compiler_invocations[0]
+        assert str(wrapper_file) in compile_command
+        generated_schemas = self.cpp_scaffold_path / "capnp_gen"
+        assert str(generated_schemas / "testlib" / f"{class_name}.capnp.c++") in compile_command
+        assert str(generated_schemas / "secondlib" / "supporting_struct.capnp.c++") in compile_command
+        assert f"-I{self.cpp_scaffold_path}" in compile_command
+        assert ("/LD" if sys.platform.startswith("win") else "-shared") in compile_command
+        assert "-lcapnp" in compile_command
+        assert f"#include <{interface_header}>" in wrapper_source
+        assert f"new testlib::{class_name}::AdapterServer(" in wrapper_source
+        assert f"new testlib::{class_name}::AdapterClient(" in wrapper_source
 
         assert entry["Library"] == "testlib"
         assert entry["ClassName"] == "MockControllerPlugin"

@@ -116,8 +116,13 @@ def test_success_regenerates_native_then_refreshes_users_and_keeps_backup(
     add_library(registry, "Consumer", ["rpp_common"])
     before = snapshot(rp.RPP_HOME)
     operations = []
-    monkeypatch.setattr(registry, "register_plugin_type_from_source",
-                        lambda source, name, **kwargs: operations.append(name))
+    registered_sources = []
+
+    def register_type(source, name, **kwargs):
+        operations.append(name)
+        registered_sources.append(source)
+
+    monkeypatch.setattr(registry, "register_plugin_type_from_source", register_type)
     refresh = registry.refresh_plugin_library
 
     def record_refresh(name):
@@ -130,6 +135,11 @@ def test_success_regenerates_native_then_refreshes_users_and_keeps_backup(
 
     assert operations == ["rpp_common", "Consumer"]
     assert snapshot(backup) == before
+    native_library = Path(registry.get_library_path("rpp_common"))
+    assert registered_sources == [native_library / "plugin_types" / "anot.capnp"]
+    assert registered_sources[0].read_text(encoding="utf-8") == "# Native schema\n"
+    sources = json.loads((native_library / "plugins.json").read_text(encoding="utf-8"))
+    assert sources["PluginTypes"] == [{"Path": "plugin_types/anot.capnp"}]
     for name in operations:
         assert registry.load_lib_manifest(name)[rp.LIBRARY_REGISTRATOR_VERSION_KEY] == (
             migration.current_registrator_version())

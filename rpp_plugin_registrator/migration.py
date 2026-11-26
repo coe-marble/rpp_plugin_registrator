@@ -163,8 +163,9 @@ def migrate_registry(manager, *, progress=print, restore_on_error=True) -> Path:
         for name in plan.libraries:
             progress(f"Migrating {name} to registrator {plan.target_version}")
             if name in plan.native_sources:
-                types._ensure_default_library(types.get_rpp_paths(), name)
-                for source in plan.native_sources[name]:
+                library_path = types._ensure_default_library(types.get_rpp_paths(), name)
+                local_sources = types.copy_bundled_plugin_types(library_path, plan.native_sources[name])
+                for source in local_sources:
                     manager.register_plugin_type_from_source(source, name, override=True)
                 manager._record_completed_library_registration_version(name)
             else:

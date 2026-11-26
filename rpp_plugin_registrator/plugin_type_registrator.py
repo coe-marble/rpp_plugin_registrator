@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-import logging
+from rpp_common.logger import RppLogger
 import shutil
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 import os
 
 from rpp_plugin_registrator.plugin_descriptors.core import (
@@ -20,7 +20,7 @@ from rpp_plugin_registrator.plugin_registrator import unregister_plugin_type as 
 from rpp_plugin_registrator.plugin_scaffold import scaffold_plugin
 
 from . import registry_config as rp
-from .utils import load_json, write_json
+from .utils import load_json, load_json5, write_json
 from .registry_config import (
     LIBRARY_MANIFEST_FILENAME,
     LIBRARY_PACKAGE_FILENAME,
@@ -39,9 +39,10 @@ from .payload_builders import (
     build_registry_plugin_type_entry,
 )
 from .registrator_version import current_registrator_version
+from .type_registration import TypeRegistrationBatch
 
 SCAFFOLD_LANGUAGES = ["all"]
-logger = logging.getLogger("rpp_plugin_registrator")
+logger = RppLogger("rpp_plugin_registrator", use_native=True)
 
 def reset_module() -> None:
     SCAFFOLD_LANGUAGES.clear()
@@ -118,10 +119,31 @@ def _ensure_default_library(paths: Dict[str, Path], library_name: str) -> Path:
 
     return library_path
 
+
+def copy_bundled_plugin_types(library_path: Path, source_files: Iterable[Path]) -> List[Path]:
+    """Give a standalone bundled library its own schemas and source declarations."""
+    plugin_types_path = library_path / "plugin_types"
+    plugin_types_path.mkdir(parents=True, exist_ok=True)
+    copied_sources = []
+    for source_file in source_files:
+        destination = plugin_types_path / source_file.name
+        shutil.copy2(source_file, destination)
+        copied_sources.append(destination)
+
+    plugins_path = library_path / LIBRARY_PLUGINS_FILENAME
+    plugins = load_json5(plugins_path)
+    plugins[LIBRARY_PLUGIN_TYPES_KEY] = [
+        {"Path": source.relative_to(library_path).as_posix()}
+        for source in copied_sources
+    ]
+    write_json(plugins_path, plugins, indent=2, sort_keys=False)
+    return copied_sources
+
+
 def _initialize_common_plugins(paths: Dict[str, Path],
         common_plugins_dir: Optional[Path],
         init_anot_only: bool,
-        override: bool) -> List[str]:
+        override: bool) -> tuple[list[dict[str, Any]], list[str]]:
     resolved_common_plugins_dir = _resolve_common_plugins_dir(common_plugins_dir)
 
 
@@ -136,21 +158,34 @@ def _initialize_common_plugins(paths: Dict[str, Path],
     whitelist_plugin_types = common_plugin_names.split(";") if common_plugin_names else None
     whitelist_plugin_types = [name.strip() for name in whitelist_plugin_types] if whitelist_plugin_types else None
 
+    source_files = []
+    sources_by_library = {}
+    for source_file in sorted(resolved_common_plugins_dir.glob("**/*.capnp"), key=sort_key):
+        source_files.append(source_file)
+        sources_by_library.setdefault(source_file.parent.name, []).append(source_file)
+        if init_anot_only and source_file.name == "anot.capnp":
+            break
+
+    # Copy all schemas before parsing so local imports resolve within each library.
+    copied_sources = {}
+    for library_name, bundled_sources in sources_by_library.items():
+        library_path = _ensure_default_library(paths, library_name)
+        for source_file in copy_bundled_plugin_types(library_path, bundled_sources):
+            copied_sources[(library_name, source_file.name)] = source_file
+
     initialized_plugin_types = []
-    for source_file in sorted(
-            resolved_common_plugins_dir.glob("**/*.capnp"), key=sort_key):
+    for source_file in source_files:
         default_library_name = Path(source_file).parent.name
-        _ensure_default_library(paths, default_library_name)
-        types = register_plugin_type_from_source(source_file,
+        local_source = copied_sources[(default_library_name, source_file.name)]
+        types = register_plugin_type_from_source(local_source,
                 default_library_name, whitelist_plugins=whitelist_plugin_types,
                 override=override)
         initialized_plugin_types.extend(types)
-        if init_anot_only and source_file.name == "anot.capnp":
-            break
-    return initialized_plugin_types
+    return initialized_plugin_types, list(sources_by_library)
 
 
-def scaffold_and_generate_from_description(description: PluginTypeInfo, only_stubs: bool = False) -> None:
+def scaffold_and_generate_from_description(description: PluginTypeInfo, only_stubs: bool = False, *,
+                                           compile_cpp: bool = True) -> None:
     class_name = description.info.get("ClassName")
     lib_name = description.info.get("Library")
     if not class_name or not lib_name:
@@ -160,7 +195,7 @@ def scaffold_and_generate_from_description(description: PluginTypeInfo, only_stu
     scaffold_plugin(description, rp.get_app_interfaces_path(),
             SCAFFOLD_LANGUAGES, only_stubs=only_stubs)
     if not only_stubs:
-        generate_plugin_type_interface(description, SCAFFOLD_LANGUAGES)
+        generate_plugin_type_interface(description, SCAFFOLD_LANGUAGES, compile_cpp=compile_cpp)
 
 def ensure_rpp_layout(
         common_plugins_dir: Optional[Path] = None,
@@ -191,19 +226,18 @@ def ensure_rpp_layout(
 
     print(f"Initializing RPP home at: {paths['home']}. This may take a while...")
 
-    initialized_plugins = _initialize_common_plugins(paths,
+    initialized_plugins, initialized_libraries = _initialize_common_plugins(paths,
         common_plugins_dir,
         init_anot_only=init_anot_only,
         override=override_initialization)
 
     # Complete library registration before marking initialization successful,
     # including when called directly by the init-home CLI.
-    manifests = {}
+    # Supporting schemas initialize libraries even without plugin interfaces.
+    manifests = {name: load_json(rp.get_app_library_manifest_path_json(name))
+                 for name in initialized_libraries}
     for plugin_type in initialized_plugins:
         library_name = plugin_type["Library"]
-        if library_name not in manifests:
-            manifests[library_name] = load_json(
-                rp.get_app_library_manifest_path_json(library_name))
         manifests[library_name].setdefault(LIBRARY_PLUGIN_TYPES_KEY, {})[
             plugin_type["PluginTypeName"]
         ] = build_library_manifest_plugin_type_entry(plugin_type)
@@ -239,7 +273,8 @@ def validate_unique_plugin_id(requested_id: str, plugins: Dict[str, Any]) -> boo
     return True
 
 def register_plugin_type(
-        desc: PluginTypeInfo, registry: dict[str, Any]) -> dict[str, Any]:
+        desc: PluginTypeInfo, registry: dict[str, Any], *,
+        type_builds: TypeRegistrationBatch | None = None) -> dict[str, Any]:
 
     info = desc.info
     library = info.get("Library")
@@ -257,12 +292,13 @@ def register_plugin_type(
     plugins = registry.setdefault(LIBRARY_PLUGIN_TYPES_KEY, {})
 
     build_type = desc.build_type or rp.get_setting("BUILD_TYPE")
+    desc.build_type = build_type
     logger.info("Registering plugin type %s (%s)", registry_id, build_type)
     register_result = register_plugin_type_dispatch(desc)
     if not register_result.success:
         raise ValueError(f"Plugin registration failed: {register_result.message}")
     desc.register_data = register_result.register_data
-    scaffold_and_generate_from_description(desc)
+    scaffold_and_generate_from_description(desc, compile_cpp=type_builds is None)
 
     entry = desc.info
     if desc.validation_data:
@@ -270,12 +306,19 @@ def register_plugin_type(
     if desc.register_data:
         entry = {**entry, **desc.register_data.as_dict()}
 
-    plugin_type_path = \
-        rp.get_app_registry_plugin_type_json_path(
-            desc.info.get("PluginTypeName"))
-    write_json(plugin_type_path, entry, indent=2, sort_keys=False)
-    plugins[registry_id] = build_registry_plugin_type_entry(desc.info)
-    logger.info("Registered plugin type %s (%s)", registry_id, build_type)
+    def publish():
+        plugin_type_path = rp.get_app_registry_plugin_type_json_path(registry_id)
+        write_json(plugin_type_path, entry, indent=2, sort_keys=False)
+        plugins[registry_id] = build_registry_plugin_type_entry(desc.info)
+        logger.info("Registered plugin type %s (%s)", registry_id, build_type)
+
+    if type_builds is None:
+        publish()
+    else:
+        needs_cpp = "cpp" in SCAFFOLD_LANGUAGES or "all" in SCAFFOLD_LANGUAGES
+        type_builds.add(desc, publish, compile_cpp=needs_cpp)
+        # Reserve names for later validation without publishing an unfinished type.
+        plugins[registry_id] = build_registry_plugin_type_entry(desc.info)
     return entry
 
 
@@ -301,7 +344,8 @@ def register_plugin_type_supporting_file(source_file: Path,
 
 def register_plugin_type_from_source(source_file: Path,
         library: str, whitelist_plugins: List[str] | None = None,
-        override: bool = False, *, build_type: str | None = None) -> list[dict[str, Any]]:
+        override: bool = False, *, build_type: str | None = None,
+        type_builds: TypeRegistrationBatch | None = None) -> list[dict[str, Any]]:
 
     """Register a plugin type from a source file and return the registered plugin type information.
     Args:
@@ -325,7 +369,7 @@ def register_plugin_type_from_source(source_file: Path,
         raise ValueError(f"Failed to parse plugin type file '{source_path}': {parse_result.message}")
     ret_plugins = []
 
-    registry = load_registry()
+    registry = type_builds.registry if type_builds is not None else load_registry()
     plugin_types = registry.setdefault(LIBRARY_PLUGIN_TYPES_KEY, {})
     plugins_validated = []
     for plugin_desc in parse_result.data.plugins:
@@ -354,10 +398,11 @@ def register_plugin_type_from_source(source_file: Path,
 
     register_plugin_type_supporting_file(source_path, library, parse_result.data)
     for plugin_desc in plugins_validated:
-        info = register_plugin_type(plugin_desc, registry=registry)
+        info = register_plugin_type(plugin_desc, registry=registry, type_builds=type_builds)
         ret_plugins.append(info)
 
-    write_json(rp.get_app_registry_json_path(), registry)
+    if type_builds is None:
+        write_json(rp.get_app_registry_json_path(), registry)
     return ret_plugins
 
 

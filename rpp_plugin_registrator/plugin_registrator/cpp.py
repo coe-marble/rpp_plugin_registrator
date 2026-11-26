@@ -1,6 +1,5 @@
 
 import json
-import logging
 import os
 from pathlib import Path
 import re
@@ -8,8 +7,12 @@ from typing import Dict, Any, List, Optional, Tuple
 import shutil
 import sys
 import subprocess
+from dataclasses import dataclass
 
-logger = logging.getLogger("rpp_plugin_registrator")
+from rpp_plugin_registrator.build_profiles import compiler_flags, normalize_build_type
+from rpp_common.logger import RppLogger
+
+logger = RppLogger("rpp_plugin_registrator", use_native=True)
 
 from rpp_plugin_registrator.registry_config import (
     get_app_interfaces_path,
@@ -36,6 +39,13 @@ from .cpp_helpers import (
     register_cpp_plugin_source,
     register_cpp_plugin_type_source
 )
+
+
+class CppCompilationError(RuntimeError):
+    def __init__(self, class_name: str, diagnostics: str):
+        # Diagnostics are already streamed; keep them available without replaying them.
+        self.diagnostics = diagnostics
+        super().__init__(f"Failed to compile C++ plugin '{class_name}'. See compiler output above.")
 
 
 def wrap_cpp_source_to_plugin_type_structure(source_file: str,
@@ -65,22 +75,8 @@ def _compile_rpp_file(source_files: List[str], out_dir: Path,
         suppress_warnings: bool = True, as_shared_lib: bool = True,
         print_to_console: bool = False, verbose: bool = False,
         build_type: Optional[str] = None) -> Tuple[Optional[str], List[str], Path]:
-    build_type = build_type or get_setting("BUILD_TYPE")
-    if sys.platform.startswith("win"):
-        build_profiles = {
-            "Debug": ["/Od", "/Z7"],
-            "Release": ["/O2", "/DNDEBUG"],
-            "RelWithDebInfo": ["/O2", "/Z7", "/DNDEBUG"],
-        }
-    else:
-        build_profiles = {
-            "Debug": ["-O0", "-g"],
-            "Release": ["-O2", "-DNDEBUG"],
-            "RelWithDebInfo": ["-O2", "-g", "-DNDEBUG"],
-        }
-    if build_type not in build_profiles:
-        raise ValueError("BUILD_TYPE must be Debug, Release, or RelWithDebInfo")
-    build_flags = build_profiles[build_type]
+    build_type = normalize_build_type(build_type or get_setting("BUILD_TYPE"))
+    build_flags = compiler_flags(build_type, windows=sys.platform.startswith("win"))
     try:
         warning_flags = ["-Wno-unused-variable"] if suppress_warnings else []
         source_file = source_files[0]  # Assuming the first source file is the main one
@@ -108,32 +104,31 @@ def _compile_rpp_file(source_files: List[str], out_dir: Path,
         logger.debug("Compiling %s (%s)", class_name, build_type)
         if print_to_console:
             result = subprocess.run(compile_cmd, check=True)
-        elif logger.handlers:
-            # GUI logging is opt-in. Read diagnostics as they arrive instead of
-            # withholding compiler output until a potentially long build ends.
+        else:
+            # Tag output so simultaneous compilers remain readable in CLI/GUI.
             logger.debug("Command: %s", subprocess.list2cmdline(compile_cmd))
             output = []
             with subprocess.Popen(compile_cmd, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True, bufsize=1) as process:
                 for line in process.stdout:
                     output.append(line)
-                    logger.debug("%s", line.rstrip())
+                    logger.info("[%s] %s", class_name, line.rstrip())
                 returncode = process.wait()
             if returncode:
                 raise subprocess.CalledProcessError(returncode, compile_cmd,
                     stderr="".join(output).encode())
             result = subprocess.CompletedProcess(compile_cmd, returncode, stderr=b"")
-        else:
-            result = subprocess.run(compile_cmd, check=True, \
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if result.returncode != 0:
             return f"Compilation failed for plugin class '{class_name}'" \
                 + f" in file '{source_file}': {result.stderr.decode()}", compile_cmd, out_file_path
     except subprocess.CalledProcessError as e:
         full_command = " ".join(compile_cmd)
+        diagnostics = e.stderr or e.output or b""
+        if isinstance(diagnostics, bytes):
+            diagnostics = diagnostics.decode("utf-8", errors="replace")
         return f"Error during compilation of class '{class_name}'" \
             + f" in file '{source_file}'.\nCommand: {full_command}" \
-            + f"\nError: {str(e)}\n{e.stderr.decode('utf-8')}", compile_cmd, out_file_path
+            + f"\nError: {str(e)}\n{diagnostics}", compile_cmd, out_file_path
     if as_shared_lib:
         (out_dir / f"{class_name}.build.json").write_text(
             json.dumps({"build_type": build_type}), encoding="utf-8")
@@ -220,10 +215,8 @@ def compile_cpp_plugin(source_file: PluginInfo,
 
 def validation_build_type(build_type: Optional[str] = None) -> str:
     # GDB reads type information from the plugin, even for a Release install.
-    requested = build_type if build_type is not None else get_setting("BUILD_TYPE")
-    if requested not in {"Debug", "Release", "RelWithDebInfo"}:
-        raise ValueError("BUILD_TYPE must be Debug, Release, or RelWithDebInfo")
-    return "Debug" if requested == "Release" else requested
+    requested = normalize_build_type(build_type if build_type is not None else get_setting("BUILD_TYPE"))
+    return "Debug" if requested in {"Release", "OptimizedRelease"} else requested
 
 
 def _has_compiled_profile(directory: Path, class_name: str, build_type: str) -> bool:
@@ -236,7 +229,41 @@ def _has_compiled_profile(directory: Path, class_name: str, build_type: str) -> 
             profile.get("build_type") == build_type)
 
 
+@dataclass
+class PreparedCppPlugin:
+    result: PluginRegistrationResult
+    source: Path
+    destination: Path
+    directory: Path
+
+    def publish(self) -> None:
+        self.destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(self.source, self.destination)
+
+    def discard(self) -> None:
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+
 def register_cpp_plugin(plugin_info: PluginInfo) -> PluginRegistrationResult:
+    prepared = prepare_cpp_plugin(plugin_info)
+    try:
+        prepared.publish()
+        return prepared.result
+    finally:
+        prepared.discard()
+
+
+def prepare_cpp_plugin(plugin_info: PluginInfo) -> PreparedCppPlugin:
+    """Compile and inspect one independent plugin, without publishing registry files."""
+    directory = get_tmp_dir_for_compilation(plugin_info.info["SourceFile"], plugin_info.info["ClassName"])
+    try:
+        return _prepare_cpp_plugin(plugin_info)
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+
+
+def _prepare_cpp_plugin(plugin_info: PluginInfo) -> PreparedCppPlugin:
     """
     Registers a C++ plugin based on the provided description.
 
@@ -248,13 +275,13 @@ def register_cpp_plugin(plugin_info: PluginInfo) -> PluginRegistrationResult:
     class_name = description.get("ClassName")
     library = description.get("Library")
     tmp_out_dir = get_tmp_dir_for_compilation(source_file, class_name)
-    requested_profile = plugin_info.build_type or get_setting("BUILD_TYPE")
+    requested_profile = normalize_build_type(plugin_info.build_type or get_setting("BUILD_TYPE"))
     validation_profile = validation_build_type(requested_profile)
     if not _has_compiled_profile(tmp_out_dir, class_name, validation_profile):
         tmp_out_dir.mkdir(parents=True, exist_ok=True)
         plugin_type_library = plugin_info.validation_data.plugin_type_library
         plugin_type = plugin_info.validation_data.plugin_type
-        compile_error, compile_cmd, _ = compile_cpp_plugin(
+        compile_error, _, _ = compile_cpp_plugin(
             source_file=source_file,
             library_name=library,
             plugin_type_library=plugin_type_library,
@@ -265,9 +292,7 @@ def register_cpp_plugin(plugin_info: PluginInfo) -> PluginRegistrationResult:
             build_type=validation_profile
         )
         if compile_error:
-            raise RuntimeError(f"Failed to compile C++ plugin '{class_name}' from source file '{source_file}'.\n"
-                            f"Compilation command: {' '.join(compile_cmd)}\n"
-                            f"Error: {compile_error}")
+            raise CppCompilationError(class_name, compile_error)
 
     shared_libs_path = get_cpp_shared_libraries_path(description.get("Library"), is_plugin=True)
     dest_path = shared_libs_path / f"{class_name}.so"
@@ -275,31 +300,25 @@ def register_cpp_plugin(plugin_info: PluginInfo) -> PluginRegistrationResult:
     metadata = extract_plugin_metadata(shared_lib_path, class_name)
     # Debug and RelWithDebInfo already have usable symbols and can be reused.
     # Release needs a separate final build after metadata extraction.
-    if requested_profile == "Release":
-        compile_error, compile_cmd, _ = compile_cpp_plugin(
+    if requested_profile in {"Release", "OptimizedRelease"}:
+        compile_error, _, _ = compile_cpp_plugin(
             source_file=source_file,
             library_name=library,
             plugin_type_library=plugin_info.validation_data.plugin_type_library,
             plugin_type_name=plugin_info.validation_data.plugin_type,
             out_dir=tmp_out_dir,
             class_name=class_name,
-            build_type="Release",
+            build_type=requested_profile,
         )
         if compile_error:
-            raise RuntimeError(f"Failed to compile optimized plugin '{class_name}': {compile_error}")
-    shutil.move(shared_lib_path, dest_path)
-
-    if tmp_out_dir.exists():
-        shutil.rmtree(str(tmp_out_dir))
-
-
+            raise CppCompilationError(class_name, compile_error)
     registry_path = get_app_registry_path()
     dest_path_relative = dest_path.relative_to(registry_path)
     plugin_type_shared_lib_path = get_plugin_type_shared_library_path(
         plugin_info.validation_data.plugin_type_library,
         plugin_info.validation_data.plugin_type_class_name
     )
-    return PluginRegistrationResult(
+    result = PluginRegistrationResult(
         success=True,
         message=f"C++ plugin '{class_name}' registered successfully.",
         register_data=PluginRegisterData(
@@ -309,6 +328,7 @@ def register_cpp_plugin(plugin_info: PluginInfo) -> PluginRegistrationResult:
             build_type=requested_profile,
         )
     )
+    return PreparedCppPlugin(result, shared_lib_path, dest_path, tmp_out_dir)
 
 def unregister_cpp_plugin(plugin_info: Dict[str, Any]) -> bool:
     """
@@ -324,40 +344,54 @@ def unregister_cpp_plugin(plugin_info: Dict[str, Any]) -> bool:
     return True
 
 
-def generate_cpp_plugin_interface(plugin_type_info: PluginTypeInfo) -> None:
-    """
-    Registers a C++ plugin interface based on the provided plugin type information.
+@dataclass
+class PreparedCppPluginType:
+    source: Path
+    destination: Path
+    directory: Path
 
-    Args:
-        plugin_type_info (Dict[str, Any]): A dictionary containing the plugin type information.
-    """
+    def publish(self) -> None:
+        self.destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(self.source, self.destination)
+
+    def discard(self) -> None:
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+
+def generate_cpp_plugin_interface(plugin_type_info: PluginTypeInfo) -> None:
+    prepared = prepare_cpp_plugin_interface(plugin_type_info)
+    try:
+        prepared.publish()
+    finally:
+        prepared.discard()
+
+
+def prepare_cpp_plugin_interface(plugin_type_info: PluginTypeInfo) -> PreparedCppPluginType:
+    """Compile a generated type interface without installing its shared library."""
     description = plugin_type_info.info
     class_name = description.get("ClassName")
     lib_name = description.get("Library")
     hpp_source_file = get_app_interfaces_path() / "cpp" / "rpp_plugin_types" / lib_name / f"{class_name}.hpp"
     tmp_out_dir = get_tmp_dir_for_compilation(hpp_source_file, class_name)
-    registration_profile = plugin_type_info.build_type or get_setting("BUILD_TYPE")
-    validation_build_type(registration_profile)  # Validate before compilation.
-    if not _has_compiled_profile(tmp_out_dir, class_name, registration_profile):
-        tmp_out_dir.mkdir(parents=True, exist_ok=True)
-        compile_error, compile_cmd, _ = compile_cpp_plugin_type(
-            source_file=hpp_source_file,
-            plugin_type_info=plugin_type_info,
-            out_dir=tmp_out_dir,
-            suppress_warnings=True,
-            build_type=registration_profile
-        )
-        if compile_error:
-            shutil.rmtree(str(tmp_out_dir))
-            raise RuntimeError(
-                f"Failed to compile C++ plugin '{class_name}'.\n"
-                    + f"Error: {compile_error}")
-
-    dest_path = get_cpp_shared_libraries_path(description["Library"], is_plugin=False)
-    shutil.move(tmp_out_dir / f"{class_name}.so", dest_path / f"{class_name}.so")
-
-    if tmp_out_dir.exists():
-        shutil.rmtree(str(tmp_out_dir))
+    registration_profile = normalize_build_type(plugin_type_info.build_type or get_setting("BUILD_TYPE"))
+    try:
+        if not _has_compiled_profile(tmp_out_dir, class_name, registration_profile):
+            tmp_out_dir.mkdir(parents=True, exist_ok=True)
+            compile_error, _, _ = compile_cpp_plugin_type(
+                source_file=hpp_source_file,
+                plugin_type_info=plugin_type_info,
+                out_dir=tmp_out_dir,
+                suppress_warnings=True,
+                build_type=registration_profile
+            )
+            if compile_error:
+                raise CppCompilationError(class_name, compile_error)
+        destination = (get_cpp_shared_libraries_path(description["Library"], is_plugin=False) /
+                       f"{class_name}.so")
+        return PreparedCppPluginType(tmp_out_dir / f"{class_name}.so", destination, tmp_out_dir)
+    except BaseException:
+        shutil.rmtree(tmp_out_dir, ignore_errors=True)
+        raise
 
 def remove_cpp_plugin_interface(plugin_type_info: PluginTypeInfo) -> None:
     """
@@ -402,7 +436,7 @@ def get_cpp_plugin_info_string_from_debug_symbols(
         )
         f.write(dummy_source_formatted)
 
-    compile_error, compile_cmd, out_file = _compile_rpp_file(
+    compile_error, _, out_file = _compile_rpp_file(
         source_files=[str(dummy_source_file)],
         out_dir=path,
         import_flags=[],
@@ -422,11 +456,7 @@ def get_cpp_plugin_info_string_from_debug_symbols(
         )
         f.write(gdb_source_formatted)
     if compile_error:
-        raise RuntimeError(
-            "Failed to compile dummy C++ plugin for extracting parameters of "
-            + f"'{class_name}' from shared library '{shared_lib_path}'.\n"
-            + f"Compilation command: {' '.join(compile_cmd)}\n"
-            + f"Error: {compile_error}")
+        raise CppCompilationError(f"dummy_{class_name}", compile_error)
 
     gdb_cmd = ["gdb", "-batch", "-x", str(gdb_source_file)]
     logger.debug("Inspecting %s metadata with GDB", class_name)

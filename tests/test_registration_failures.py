@@ -132,6 +132,33 @@ def test_failed_metadata_write_restores_previous_registration(
     assert files_under(registry.home) == before
 
 
+@pytest.mark.parametrize("replacement", [False, True])
+def test_staged_binary_and_metadata_are_restored_if_publication_fails(
+        registry, monkeypatch, tmp_path, replacement):
+    from rpp_plugin_registrator.plugin_registrator.cpp import PreparedCppPlugin
+
+    installed = registry.home / "registry" / "plugins" / "Controller.so"
+    if replacement:
+        installed.parent.mkdir(parents=True, exist_ok=True)
+        installed.write_bytes(b"previous binary")
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    source = staged / "Controller.so"
+    source.write_bytes(b"new binary")
+    prepared = PreparedCppPlugin(registry.backend.return_value, source, installed, staged)
+    before = files_under(registry.home)
+    registry.plugin.info["SourceLanguage"] = "cpp"
+    registry.manager.add_to_manifest = Mock(side_effect=PermissionError("manifest is read only"))
+
+    with pytest.raises(PermissionError, match="manifest is read only"):
+        registry.manager.register_plugin(registry.plugin, "TestLib", prepared=prepared)
+
+    registry.backend.assert_not_called()
+    assert files_under(registry.home) == before
+    prepared.discard()
+    assert not staged.exists()
+
+
 @pytest.mark.parametrize("link", [False, True], ids=["copied", "linked"])
 def test_failed_library_refresh_removes_partial_registration(registry, tmp_path, monkeypatch, link):
     external = tmp_path / "external" / "NewLibrary"

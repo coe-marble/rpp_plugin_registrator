@@ -8,6 +8,7 @@ from rpp_plugin_registrator.plugin_descriptors.core import (
     PluginValidationResult, PluginValidationData
 )
 from ..plugin_registrator.cpp import (
+    CppCompilationError,
     compile_cpp_plugin,
     validation_build_type,
     get_tmp_dir_for_compilation
@@ -92,7 +93,7 @@ def validate_cpp_plugin(desc: PluginInfo, plugin_types: Dict[str, PluginTypeInfo
         if compile_error:
             if tmp_out_dir.exists():
                 shutil.rmtree(str(tmp_out_dir))
-            return early_return_invalid(compile_error)
+            return early_return_invalid(str(CppCompilationError(class_name, compile_error)))
     except Exception as e:
         full_command = " ".join(cmd)
         if tmp_out_dir.exists():

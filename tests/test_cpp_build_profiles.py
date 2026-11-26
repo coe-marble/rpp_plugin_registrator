@@ -2,7 +2,7 @@ import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import ANY, MagicMock, Mock
 
 import pytest
 
@@ -13,28 +13,49 @@ from rpp_plugin_registrator.plugin_registrator import cpp
     ("Debug", {"-O0", "-g"}),
     ("Release", {"-O2", "-DNDEBUG"}),
     ("RelWithDebInfo", {"-O2", "-g", "-DNDEBUG"}),
+    ("ReleaseWithSymbols", {"-O2", "-g", "-DNDEBUG"}),
+    ("OptimizedRelease", {"-O3", "-DNDEBUG"}),
 ])
 def test_compiler_flags_and_profile_marker(monkeypatch, tmp_path, profile, flags):
     # Inspect the command without invoking a compiler.
     monkeypatch.setattr(cpp.sys, "platform", "linux")
-    run = Mock(return_value=SimpleNamespace(returncode=0))
-    monkeypatch.setattr(cpp.subprocess, "run", run)
+    process = Mock(stdout=iter([]))
+    process.wait.return_value = 0
+    context = MagicMock()
+    context.__enter__.return_value = process
+    monkeypatch.setattr(cpp.subprocess, "Popen", Mock(return_value=context))
+    monkeypatch.setattr(cpp.subprocess, "run", Mock(side_effect=AssertionError("Unexpected compiler")))
     error, command, output = cpp._compile_rpp_file(
         ["example.cpp"], tmp_path, [], [], "Example", build_type=profile)
     assert error is None
     assert flags <= set(command)
     assert output == tmp_path / "Example.so"
-    assert json.loads((tmp_path / "Example.build.json").read_text()) == {"build_type": profile}
+    canonical = "RelWithDebInfo" if profile == "ReleaseWithSymbols" else profile
+    assert json.loads((tmp_path / "Example.build.json").read_text()) == {"build_type": canonical}
+
+
+@pytest.mark.parametrize("profile,flags", [
+    ("Debug", ["/Od", "/Z7"]),
+    ("Release", ["/O2", "/DNDEBUG"]),
+    ("ReleaseWithSymbols", ["/O2", "/Z7", "/DNDEBUG"]),
+    ("OptimizedRelease", ["/O2", "/DNDEBUG"]),
+])
+def test_windows_profiles_use_supported_msvc_flags(profile, flags):
+    from rpp_plugin_registrator.build_profiles import compiler_flags
+
+    assert compiler_flags(profile, windows=True) == flags
 
 
 @pytest.mark.parametrize("profile,expected_compiles", [
     ("RelWithDebInfo", []),
     ("Debug", []),
     ("Release", ["Release"]),
+    ("OptimizedRelease", ["OptimizedRelease"]),
 ])
 @pytest.mark.parametrize("per_plugin", [False, True])
+@pytest.mark.parametrize("staged_registration", [False, True])
 def test_registration_reuses_symbol_rich_builds_and_recompiles_release(
-        monkeypatch, tmp_path, profile, expected_compiles, per_plugin):
+        monkeypatch, tmp_path, profile, expected_compiles, per_plugin, staged_registration):
     default_profile = ("Debug" if profile != "Debug" else "Release") if per_plugin else profile
     monkeypatch.setattr(cpp, "get_setting", lambda name: default_profile)
     validation_profile = "RelWithDebInfo" if profile == "RelWithDebInfo" else "Debug"
@@ -69,12 +90,21 @@ def test_registration_reuses_symbol_rich_builds_and_recompiles_release(
         validation_data=SimpleNamespace(plugin_type_library="examples", plugin_type="examples::Type",
                                         plugin_type_class_name="Type"),
     )
-    result = cpp.register_cpp_plugin(info)
+    if staged_registration:
+        prepared = cpp.prepare_cpp_plugin(info)
+        assert not (installed / "Example.so").exists()
+        assert (staged / "Example.so").is_file()
+        prepared.publish()
+        result = prepared.result
+        prepared.discard()
+    else:
+        result = cpp.register_cpp_plugin(info)
     assert result.success
     assert result.register_data.as_dict()["BuildType"] == profile
     assert compiles == expected_compiles
     assert (installed / "Example.so").read_text() == (
         "optimized" if expected_compiles else "validation")
+    assert not staged.exists()
 
 
 def test_directory_without_profile_is_not_reused(tmp_path):
@@ -102,17 +132,23 @@ def test_individual_registration_selects_mode_before_validation_and_remembers_it
     assert remembered.build_type == "Debug"
 
 
-@pytest.mark.parametrize("profile", ["Debug", "Release"])
+@pytest.mark.parametrize("profile", ["Debug", "Release", "OptimizedRelease", "RelWithDebInfo"])
 def test_library_refresh_applies_one_build_type_to_all_plugins(monkeypatch, tmp_path, profile):
     import rpp_plugin_registrator.library_manager as library_manager
+    from rpp_plugin_registrator.plugin_descriptors.core import PluginInfo
 
+    (tmp_path / "interfaces.capnp").write_text("@0xabcdefabcdefabcd;\n")
+    for name in ("first.py", "second.py"):
+        (tmp_path / name).touch()
     (tmp_path / "plugins.json").write_text(json.dumps({
         "PluginTypes": [{"Path": "interfaces.capnp"}],
-        "Plugins": [{"Path": "first.hpp"}, {"Path": "second.hpp"}]}))
+        "Plugins": [{"Path": "first.py"}, {"Path": "second.py"}]}))
     manager = library_manager.LibraryManager.__new__(library_manager.LibraryManager)
     manager.get_library_path = Mock(return_value=tmp_path)
     manager.is_valid_plugin_library = Mock(return_value=True)
-    manager._prepare_plugin_registration = Mock()
+    manager._plugin_registration_request = Mock(side_effect=lambda source, *args, **kwargs: PluginInfo(
+        info={"ClassName": source.stem, "SourceLanguage": "python"}, build_type=kwargs["build_type"]))
+    manager._validate_plugin_info = Mock(side_effect=lambda info, *args, **kwargs: info)
     manager.register_plugin = Mock()
     manager.add_to_manifest = Mock()
     manager._record_completed_library_registration_version = Mock()
@@ -124,20 +160,23 @@ def test_library_refresh_applies_one_build_type_to_all_plugins(monkeypatch, tmp_
     monkeypatch.setattr(library_manager.ptyp_reg_api, "register_plugin_type_from_source", register_types)
     manager.refresh_plugin_library("examples", build_type=profile)
     register_types.assert_called_once_with(
-        tmp_path / "interfaces.capnp", "examples", override=True, build_type=profile)
-    assert manager._prepare_plugin_registration.call_count == 2
+        tmp_path / "interfaces.capnp", "examples", override=True, build_type=profile,
+        type_builds=ANY)
+    assert manager._plugin_registration_request.call_count == 2
     assert all(call.kwargs["build_type"] == profile
-               for call in manager._prepare_plugin_registration.call_args_list)
+               for call in manager._plugin_registration_request.call_args_list)
     manager._record_completed_library_registration_version.reset_mock()
-    manager._prepare_plugin_registration.side_effect = ValueError("compiler failed")
+    manager._validate_plugin_info.side_effect = ValueError("compiler failed")
     with pytest.warns(UserWarning, match="compiler failed"):
         with pytest.raises(ValueError, match="compiler failed"):
             manager.refresh_plugin_library("examples", throw=True, build_type=profile)
     manager._record_completed_library_registration_version.assert_not_called()
 
 
-@pytest.mark.parametrize("profile", ["Debug", "Release"])
-def test_plugin_type_compilation_honors_explicit_build_type(monkeypatch, tmp_path, profile):
+@pytest.mark.parametrize("profile", ["Debug", "Release", "OptimizedRelease"])
+@pytest.mark.parametrize("staged_registration", [False, True])
+def test_plugin_type_compilation_honors_explicit_build_type(
+        monkeypatch, tmp_path, profile, staged_registration):
     from rpp_plugin_registrator.plugin_descriptors.core import PluginTypeInfo
 
     # The GUI selection must win over the CLI's RelWithDebInfo default.
@@ -156,10 +195,18 @@ def test_plugin_type_compilation_honors_explicit_build_type(monkeypatch, tmp_pat
 
     compile_type_mock = Mock(side_effect=compile_type)
     monkeypatch.setattr(cpp, "compile_cpp_plugin_type", compile_type_mock)
-    cpp.generate_cpp_plugin_interface(PluginTypeInfo(
-        info={"ClassName": "Example", "Library": "examples"}, build_type=profile))
+    description = PluginTypeInfo(
+        info={"ClassName": "Example", "Library": "examples"}, build_type=profile)
+    if staged_registration:
+        prepared = cpp.prepare_cpp_plugin_interface(description)
+        assert not (installed / "Example.so").exists()
+        prepared.publish()
+        prepared.discard()
+    else:
+        cpp.generate_cpp_plugin_interface(description)
     assert compile_type_mock.call_args.kwargs["build_type"] == profile
     assert (installed / "Example.so").is_file()
+    assert not staged.exists()
 
 
 def test_metadata_failure_preserves_loader_diagnostics_from_gdb_stderr(monkeypatch, tmp_path):
@@ -201,11 +248,27 @@ def test_compiler_diagnostics_are_streamed_and_preserved_on_failure(
     assert ("Compiling Example (Debug)" in caplog.text) is (log_level == logging.DEBUG)
     assert ("Compiled Example (Debug)" in caplog.text) is (
         log_level == logging.DEBUG and returncode == 0)
-    assert ("example.hpp: warning: diagnostic" in caplog.text) is (log_level == logging.DEBUG)
+    assert "[Example] example.hpp: warning: diagnostic" in caplog.text
     assert ("Command:" in caplog.text) is (log_level == logging.DEBUG)
     assert (tmp_path / "Example.build.json").exists() is (returncode == 0)
     if returncode:
         assert "example.hpp: warning: diagnostic" in error
+        from rpp_plugin_registrator.plugin_descriptors.core import PluginTypeInfo
+
+        staged = tmp_path / "staged"
+        monkeypatch.setattr(cpp, "get_app_interfaces_path", lambda: tmp_path)
+        monkeypatch.setattr(cpp, "get_tmp_dir_for_compilation", lambda *args: staged)
+        monkeypatch.setattr(cpp, "compile_cpp_plugin_type",
+            Mock(return_value=(error, [], staged / "Example.so")))
+        description = PluginTypeInfo(
+            info={"ClassName": "Example", "Library": "examples"}, build_type="Debug")
+        with pytest.raises(cpp.CppCompilationError) as caught:
+            cpp.prepare_cpp_plugin_interface(description)
+        logger.error("%s", caught.value)
+        assert "Failed to compile C++ plugin 'Example'" in str(caught.value)
+        assert caught.value.diagnostics == error
+        assert caplog.text.count("example.hpp: warning: diagnostic") == 1
+        assert not staged.exists()
     else:
         assert error is None
     run.assert_not_called()

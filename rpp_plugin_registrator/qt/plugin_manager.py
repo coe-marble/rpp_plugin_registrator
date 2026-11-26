@@ -1,5 +1,4 @@
 import os
-import logging
 from collections import deque
 from datetime import datetime
 import shutil
@@ -13,17 +12,12 @@ from rpp_plugin_registrator.library_manager import LibraryManager
 from rpp_plugin_registrator.library_registration_status import (
     compute_library_registration_status,
 )
-from rpp_plugin_registrator.registrator_version import current_registrator_version
+from rpp_plugin_registrator.registrator_version import current_registrator_version, is_newer_version
+from rpp_plugin_registrator.registry_config import LIBRARY_REGISTRATOR_VERSION_KEY
 from rpp_plugin_registrator.qt.qt_utils import do_in_thread, open_file_in_editor, open_folder
+from rpp_plugin_registrator.build_profiles import BUILD_PROFILES, build_type_label, compiler_flags
+from rpp_common.logger import RppLogger
 
-
-class _GuiLogHandler(logging.Handler):
-    def __init__(self, send_message):
-        super().__init__(logging.INFO)
-        self.send_message = send_message
-
-    def emit(self, record):
-        self.send_message(self.format(record))
 
 class NewLibraryDialog(QDialog):
     def __init__(self, parent=None, title="Enter values"):
@@ -84,6 +78,7 @@ class NewLibraryDialog(QDialog):
 
 class RPPPluginManager(QMainWindow):
     log_received = QtCore.pyqtSignal(str)
+    registration_progress = QtCore.pyqtSignal(object)
 
     def eventFilter(self, source, event):
         if event.type() != event.Type.MouseButtonPress:
@@ -122,11 +117,9 @@ class RPPPluginManager(QMainWindow):
         self.do_in_progress = False
         self._pending_operations = deque()
         self.log_received.connect(self.log, QtCore.Qt.ConnectionType.QueuedConnection)
-        self._registration_logger = logging.getLogger("rpp_plugin_registrator")
-        self._previous_log_level = self._registration_logger.level
-        self._log_handler = _GuiLogHandler(self.log_received.emit)
-        self._registration_logger.addHandler(self._log_handler)
-        self._registration_logger.setLevel(logging.INFO)
+        self.registration_progress.connect(self._on_registration_progress, QtCore.Qt.ConnectionType.QueuedConnection)
+        self._registration_logger = RppLogger("rpp_plugin_registrator", use_native=True)
+        self._log_subscription = self._registration_logger.add_sink(self.log_received.emit)
         self.init()
         self.log(f"rpp-plugin-registrator {current_registrator_version()}")
         self.load_plugins()
@@ -138,6 +131,7 @@ class RPPPluginManager(QMainWindow):
         self.select_library()
 
     def init(self):
+        self._init_build_controls()
         self.libraryListWidget.itemSelectionChanged.connect(self.on_library_selected)
         self.libraryListWidget.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.pluginTypesTreeView.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -163,11 +157,38 @@ class RPPPluginManager(QMainWindow):
         self.linkLibraryBtn.clicked.connect(self.link_library)
         self.detectLibrariesFromFolderBtn.clicked.connect(self.detect_libraries_from_folder)
 
+    def _init_build_controls(self):
+        self.libraryBuildTypeComboBox.clear()
+        for label, profile in BUILD_PROFILES:
+            self.libraryBuildTypeComboBox.addItem(label, profile)
+            self.libraryBuildTypeComboBox.setItemData(self.libraryBuildTypeComboBox.count() - 1,
+                " ".join(compiler_flags(profile, windows=os.name == "nt")), QtCore.Qt.ItemDataRole.ToolTipRole)
+        self.libraryBuildTypeComboBox.setCurrentIndex(self.libraryBuildTypeComboBox.findData("Release"))
+        self.registrationProgressBar = QProgressBar(self)
+        self.registrationProgressBar.setRange(0, 1)
+        self.registrationProgressBar.hide()
+        self.statusBar().addPermanentWidget(self.registrationProgressBar)
+
+    def _selected_build_type(self):
+        return self.libraryBuildTypeComboBox.currentData()
+
+    def _on_registration_progress(self, progress):
+        labels = {"types": "Register plugin types", "plugin_builds": "Compile plugins", "publish": "Publish plugins"}
+        self.registrationProgressBar.setRange(0, max(1, progress.total))
+        self.registrationProgressBar.setValue(progress.completed if progress.total else 1)
+        self.registrationProgressBar.show()
+        text = f"{labels.get(progress.phase, progress.phase)}: {progress.completed}/{progress.total}"
+        if progress.item:
+            text += f" — {progress.item}"
+        if progress.status == "failed":
+            text += " — failed"
+        self.statusBar().showMessage(text)
+
     def _init_plugin_table(self):
         self.pluginTableWidget = QTableWidget(self)
         self.pluginTableWidget.setColumnCount(6)
         self.pluginTableWidget.setHorizontalHeaderLabels(
-            ["Name", "Plugin Name", "Plugin Type", "Library", "Debug", "Description"])
+            ["Name", "Plugin Name", "Plugin Type", "Library", "Build profile", "Description"])
         self.pluginTableWidget.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.pluginTableWidget.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.pluginTableWidget.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -281,18 +302,16 @@ class RPPPluginManager(QMainWindow):
                     plugin_name_item = QTableWidgetItem(plugin.get("PluginName", ""))
                     lib_item = QTableWidgetItem(plugin.get("Library", ""))
                     desc_item = QTableWidgetItem(plugin.get("Description", ""))
-                    debug_item = QTableWidgetItem()
                     build_type = plugin.get("BuildType")
-                    debug_item.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled |
+                    build_item = QTableWidgetItem(build_type_label(build_type))
+                    build_item.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled |
                         QtCore.Qt.ItemFlag.ItemIsSelectable)
-                    debug_item.setCheckState(QtCore.Qt.CheckState.Checked if build_type == "Debug"
-                                            else QtCore.Qt.CheckState.Unchecked)
-                    debug_item.setToolTip(f"Registered build type: {build_type or 'Unknown'}")
+                    build_item.setToolTip(f"Registered build type: {build_type or 'Unknown'}")
                     self.pluginTableWidget.setItem(row, 0, name_item)
                     self.pluginTableWidget.setItem(row, 1, plugin_name_item)
                     self.pluginTableWidget.setItem(row, 2, type_item)
                     self.pluginTableWidget.setItem(row, 3, lib_item)
-                    self.pluginTableWidget.setItem(row, 4, debug_item)
+                    self.pluginTableWidget.setItem(row, 4, build_item)
                     self.pluginTableWidget.setItem(row, 5, desc_item)
                     # store plugin data in the first column item
                     name_item.setData(QtCore.Qt.ItemDataRole.UserRole, plugin)
@@ -324,11 +343,12 @@ class RPPPluginManager(QMainWindow):
 
     def register_plugin_library(self, path=None, link_install=False):
         if path is None:
-            path = Path(self.ask_library_path())
+            path = self.ask_library_path()
         if path is None:
             self.log("Invalid library file selected.")
             return
-        build_type = "Debug" if self.libraryDebugCheckBox.isChecked() else "Release"
+        build_type = self._selected_build_type()
+        jobs = self.libraryJobsSpinBox.value()
         self._registration_logger.debug("Registering library from %s (%s)", path, build_type)
 
         def on_finish(result, error):
@@ -342,7 +362,8 @@ class RPPPluginManager(QMainWindow):
 
         def run():
             self.lib_manager.register_plugin_library(
-                Path(path), link_register=link_install, build_type=build_type)
+                Path(path), link_register=link_install, build_type=build_type, jobs=jobs,
+                progress=self.registration_progress.emit)
 
         self._do_fn(run, on_finish)
 
@@ -417,7 +438,8 @@ class RPPPluginManager(QMainWindow):
         if lib is None:
             QMessageBox.warning(self, "Warning", "No library selected.")
             return
-        build_type = "Debug" if self.libraryDebugCheckBox.isChecked() else "Release"
+        build_type = self._selected_build_type()
+        jobs = self.libraryJobsSpinBox.value()
 
         def on_finish(result, error):
             if error is not None:
@@ -427,7 +449,8 @@ class RPPPluginManager(QMainWindow):
             self.select_library(lib)
 
         def run():
-            self.lib_manager.refresh_plugin_library(lib, throw=True, build_type=build_type)
+            self.lib_manager.refresh_plugin_library(lib, throw=True, build_type=build_type, jobs=jobs,
+                progress=self.registration_progress.emit)
 
         self._do_fn(run, on_finish)
 
@@ -453,7 +476,7 @@ class RPPPluginManager(QMainWindow):
             QMessageBox.warning(self, "Warning", "Plugin library not found.")
             return
         lib_path = self.get_library_path_with_checks(lib)
-        build_type = "Debug" if self.libraryDebugCheckBox.isChecked() else "Release"
+        build_type = self._selected_build_type()
 
         def on_finish(result, error):
             if self.selected_item_type == "plugin":
@@ -502,7 +525,7 @@ class RPPPluginManager(QMainWindow):
             self.log(f"Unsupported plugin type file type: '{file_path}'.")
             return
 
-        build_type = "Debug" if self.libraryDebugCheckBox.isChecked() else "Release"
+        build_type = self._selected_build_type()
         def run():
             self.lib_manager.register_plugin_type_from_source(
                 full_plugin_path, lib, build_type=build_type)
@@ -560,7 +583,7 @@ class RPPPluginManager(QMainWindow):
             self.log(f"Unsupported plugin file type: '{file_path}'.")
             return
 
-        build_type = "Debug" if self.libraryDebugCheckBox.isChecked() else "Release"
+        build_type = self._selected_build_type()
 
         def run():
             return self.lib_manager.register_plugin_from_source(full_plugin_path, lib, build_type=build_type)
@@ -586,15 +609,19 @@ class RPPPluginManager(QMainWindow):
 
         self.do_in_progress = True
         controls = [*self.findChildren(QPushButton), self.libraryListWidget,
-                    self.pluginTableWidget, self.pluginTypesTreeView, self.libraryDebugCheckBox]
+                    self.pluginTableWidget, self.pluginTypesTreeView, self.libraryBuildTypeComboBox,
+                    self.libraryJobsSpinBox]
         enabled_states = [(control, control.isEnabled()) for control in controls]
         for control, _ in enabled_states:
             control.setEnabled(False)
         self.statusBar().showMessage("Registration in progress…")
+        self.registrationProgressBar.setRange(0, 0)
+        self.registrationProgressBar.show()
 
         def on_finish_wrapper(result, error):
             # do_in_thread delivers this callback on the GUI thread.
             self.do_in_progress = False
+            self.registrationProgressBar.hide()
             for control, enabled in enabled_states:
                 control.setEnabled(enabled)
             if error is None:
@@ -627,8 +654,7 @@ class RPPPluginManager(QMainWindow):
             self.log("Wait for the current registration to finish before closing.")
             event.ignore()
             return
-        self._registration_logger.removeHandler(self._log_handler)
-        self._registration_logger.setLevel(self._previous_log_level)
+        self._log_subscription.close()
         super().closeEvent(event)
 
     def unregister_plugin_or_type(self):
@@ -849,10 +875,25 @@ class RPPPluginManager(QMainWindow):
 
     def fill_data(self):
         self.libraryListWidget.clear()
+        current_version = current_registrator_version()
         sorted_libraries = sorted(self.libraries, key=lambda x: x['Name'])
-        for p in sorted_libraries:
-            item = QListWidgetItem(p['Name'])
-            item.setData(QtCore.Qt.ItemDataRole.UserRole, p)
+        for library in sorted_libraries:
+            registered_version = library.get(LIBRARY_REGISTRATOR_VERSION_KEY)
+            label = library['Name']
+            tooltip = (
+                f"Registered with rpp-plugin-registrator: {registered_version or 'Unknown'}\n"
+                f"Current rpp-plugin-registrator: {current_version}"
+            )
+            if not registered_version:
+                tooltip += "\nRefresh this library to record the current registration version."
+            elif is_newer_version(current_version, registered_version):
+                tooltip += "\nRefresh this library to update its generated interfaces."
+            if registered_version != current_version:
+                label += " *"
+            item = QListWidgetItem(label)
+            item.setToolTip(tooltip)
+            # Display labels may change; selection and operations use the stored name.
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, library)
             self.libraryListWidget.addItem(item)
 
 

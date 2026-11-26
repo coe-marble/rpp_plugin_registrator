@@ -65,7 +65,8 @@ def unregister_plugin_type(plugin_type_info: Dict[str, str]) -> None:
     else:
         raise ValueError(f"No unregistrator available for source language '{source_language}'.")
 
-def generate_plugin_type_interface(plugin_type_info: PluginTypeInfo, languages: list = None) -> None:
+def generate_plugin_type_interface(plugin_type_info: PluginTypeInfo, languages: list = None, *,
+                                   compile_cpp: bool = True) -> None:
     if languages is None:
         languages = ["all"]
 
@@ -73,7 +74,7 @@ def generate_plugin_type_interface(plugin_type_info: PluginTypeInfo, languages: 
     if not is_supporting_file:
         if "python" in languages or "all" in languages:
             generate_python_plugin_interface(plugin_type_info)
-        if "cpp" in languages or "all" in languages:
+        if compile_cpp and ("cpp" in languages or "all" in languages):
             generate_cpp_plugin_interface(plugin_type_info)
 
 def remove_plugin_type_interface(plugin_type_info: Dict[str, str], languages: list = None) -> None:

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import logging
 from typing import Any, Union
 import json5
 import os, sys
@@ -9,7 +8,17 @@ import shutil
 import warnings
 from pathlib import Path
 from dataclasses import dataclass
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
+from threading import Event
+from time import monotonic
+from rpp_plugin_registrator.build_profiles import normalize_build_type
+from rpp_plugin_registrator.registration_order import schema_registration_order
+from rpp_plugin_registrator.registration_progress import RegistrationProgress
+from rpp_plugin_registrator.type_registration import TypeRegistrationBatch
+from rpp_plugin_registrator.plugin_registrator.cpp import prepare_cpp_plugin
+from rpp_plugin_registrator.plugin_registrator.cpp_helpers import get_tmp_dir_for_compilation
 from rpp_common.helpers import restore_on_failure
+from rpp_common.logger import RppLogger
 import rpp_plugin_registrator.registry_config as rp
 from rpp_plugin_registrator import plugin_type_registrator as ptyp_reg_api
 from rpp_plugin_registrator import plugin_registrator as p_reg_api
@@ -47,7 +56,7 @@ from rpp_plugin_registrator.library_registration_status import (
     compute_library_registration_status,
 )
 
-logger = logging.getLogger("rpp_plugin_registrator")
+logger = RppLogger("rpp_plugin_registrator", use_native=True)
 
 @dataclass
 class LibraryHandle:
@@ -486,13 +495,20 @@ class LibraryManager:
         return True
 
     # Library Management Methods
-    def refresh_plugin_library(self, lib_name, throw=True, *, build_type: str | None = None):
-        """Refresh every plugin with the same requested build type."""
-        build_type = build_type or rp.get_setting("BUILD_TYPE")
-        logger.debug("Refreshing library %s (%s)", lib_name, build_type)
+    def refresh_plugin_library(self, lib_name, throw=True, *, build_type: str | None = None,
+                               jobs: int = 4, progress=None):
+        """Register schema dependencies first; build plugins in parallel and publish serially."""
+        build_type = normalize_build_type(build_type or rp.get_setting("BUILD_TYPE"))
+        started = monotonic()
+        logger.debug("Refreshing library %s", lib_name)
         path = self.get_library_path(lib_name)
         if not self.is_valid_plugin_library(path):
             raise ValueError(f"Library '{lib_name}' is not a valid library")
+
+        source_root = Path(path).resolve()
+
+        def relative_source(source):
+            return Path(os.path.relpath(Path(source).resolve(), source_root)).as_posix()
 
         status = compute_library_registration_status(self, path)
         blocked_by = status.blocking_dependencies
@@ -509,38 +525,205 @@ class LibraryManager:
         except Exception as e:
             raise ValueError(f"Failed to load plugins.json for library '{lib_name}': {e}")
 
-        exts = get_supported_plugin_type_extensions()
-        for plugin_type_path, _ in self._iter_registration_files(path,
-                plugins.get(LIBRARY_PLUGIN_TYPES_KEY, []), exts, "Plugin type"):
-            logger.debug("Registering plugin type from %s", plugin_type_path)
-            infos = ptyp_reg_api.register_plugin_type_from_source(
-                plugin_type_path, lib_name, override=True, build_type=build_type)
-            self.add_to_manifest(lib_name, plugin_type_or_list=infos)
+        logger.info("Refreshing library %s (profile: %s; compile jobs: %d)",
+                    lib_name, build_type, jobs)
+        type_entries = plugins.get(LIBRARY_PLUGIN_TYPES_KEY, [])
+        bootstrap_library_path = rp.get_app_libraries_path() / lib_name
+        if not type_entries and source_root == bootstrap_library_path.resolve():
+            # Upgrade older bootstrap libraries to local schema copies once.
+            bundled_library_path = ptyp_reg_api._resolve_common_plugins_dir(None) / lib_name
+            if bundled_library_path.is_dir():
+                ptyp_reg_api.copy_bundled_plugin_types(
+                    source_root, sorted(bundled_library_path.glob("*.capnp")))
+                plugins = load_json5(Path(self._plugins_path(path)))
+                type_entries = plugins.get(LIBRARY_PLUGIN_TYPES_KEY, [])
+        type_sources = list(self._iter_registration_files(path,
+            type_entries, get_supported_plugin_type_extensions(), "Plugin type"))
+        logger.info("Found %d plugin type files in %s", len(type_sources), lib_name,
+                    extra={"rpp_color": "yellow"})
+        ordered = schema_registration_order((source for source, _ in type_sources),
+            source_root, lib_name, rp.get_app_capnp_interfaces_path())
+        if ordered:
+            logger.info("Type registration order:\n%s",
+                        "\n".join(f"  {relative_source(source)}" for source in ordered))
+        self._progress(progress, "types", 0, len(ordered))
+        type_builds = TypeRegistrationBatch(ptyp_reg_api.load_registry(), jobs) if ordered else None
+        prepared_sources = []
+        source_label, completed_types = "", 0
+        try:
+            for index, plugin_type_path in enumerate(ordered, 1):
+                source_label = relative_source(plugin_type_path)
+                self._progress(progress, "types", 0, len(ordered), source_label)
+                logger.info("[types %d/%d] Preparing %s (%s)", index, len(ordered), source_label, build_type)
+                infos = ptyp_reg_api.register_plugin_type_from_source(
+                    plugin_type_path, lib_name, override=True, build_type=build_type, type_builds=type_builds)
+                prepared_sources.append((source_label, infos))
+            if type_builds is not None:
+                type_builds.finish()
+            for index, (source_label, infos) in enumerate(prepared_sources, 1):
+                self.add_to_manifest(lib_name, plugin_type_or_list=infos)
+                completed_types = index
+                logger.info("[types %d/%d] Finished %s:\n%s",
+                            index, len(ordered), source_label,
+                            "\n".join(f"  {info.get('PluginTypeName', '')}" for info in infos) or "  supporting schema")
+                self._progress(progress, "types", index, len(ordered), source_label, "succeeded")
+        except Exception as error:
+            if type_builds is not None and type_builds.failed_source is not None:
+                source_label = relative_source(type_builds.failed_source)
+            self._progress(progress, "types", completed_types, len(ordered), source_label, "failed", str(error))
+            # CLI/GUI report the exception once; progress still marks the failed schema.
+            raise
 
-        exts = get_supported_plugin_extensions()
-        for comp_path, comp_entry in self._iter_registration_files(path,
-                plugins.get(LIBRARY_PLUGINS_KEY, []), exts, "Plugin"):
+        # All type compilers and publications finish before plugin work starts.
+        entries = list(self._iter_registration_files(path, plugins.get(LIBRARY_PLUGINS_KEY, []),
+                       get_supported_plugin_extensions(), "Plugin"))
+        logger.info("Found %d plugin sources in %s; compilation workers: %d", len(entries), lib_name, jobs,
+                    extra={"rpp_color": "yellow"})
+        requests, failures, identities = [], [], set()
+        for source, entry in entries:
             try:
-                logger.debug("Preparing plugin from %s (%s)", comp_path, build_type)
-                comp_info = self._prepare_plugin_registration(
-                    comp_path,
-                    lib_name,
-                    declared_plugin_type=comp_entry.get("PluginType"),
-                    build_type=build_type,
-                )
-            except Exception as e:
-                logger.warning("Failed to prepare plugin %s: %s", comp_path, e)
-                warnings.warn(f"Failed to get plugin info from '{comp_path}': {e}")
+                info = self._plugin_registration_request(source, lib_name,
+                    declared_plugin_type=entry.get("PluginType"), build_type=build_type,
+                    plugin_name=entry.get("Name") if entry.get("Type", "file") == "file" else None)
+                identity = info.info["ClassName"]
+                if identity in identities:
+                    raise ValueError(f"Duplicate plugin class {identity!r} in {lib_name}; each build needs a unique identity")
+                identities.add(identity)
+                requests.append((source, info))
+                logger.info("Found plugin %s::%s [%s]: %s", lib_name, identity,
+                            info.info["SourceLanguage"], relative_source(source))
+            except Exception as error:
+                logger.error("Plugin discovery failed for %s: %s", source, error)
                 if throw:
-                    raise e
-                continue
-            self.register_plugin(comp_info, lib_name, append_to_json=False, append_to_manifest=True)
+                    raise
+                failures.append(error)
+                warnings.warn(f"Failed to discover plugin '{source}': {error}")
+        self._build_and_publish_plugins(requests, lib_name, jobs, progress, throw, failures)
+        if not failures:
+            self._record_completed_library_registration_version(path)
+        logger.info("Finished refreshing %s in %.2fs (%d plugins, %d failures)",
+                    lib_name, monotonic() - started, len(requests), len(failures))
 
-        self._record_completed_library_registration_version(path)
-        logger.debug("Finished refreshing library %s", lib_name)
+    @staticmethod
+    def _progress(callback, phase, completed, total, item="", status="running", message=""):
+        if callback is not None:
+            try:
+                callback(RegistrationProgress(phase, completed, total, item, status, message))
+            except Exception:
+                logger.exception("Registration progress observer failed")
 
-    def register_plugin_library(self, path, link_register=False, *, build_type: str | None = None):
+    def _build_and_publish_plugins(self, requests, lib_name, jobs, progress, throw, failures):
+        prepared, failed, futures = {}, {}, {}
+        stopping = Event()
+        completed, total = 0, len(requests)
+        self._progress(progress, "plugin_builds", 0, total)
+
+        def build(info):
+            if stopping.is_set():
+                raise CancelledError()
+            name = f"{lib_name}::{info.info['ClassName']}"
+            started = monotonic()
+            logger.info("Building %s (%s)", name, info.build_type)
+            try:
+                self._validate_plugin_info(info, lib_name, persist_compiled_files=True)
+                if stopping.is_set():
+                    raise CancelledError()
+                info.info = apply_library_context_to_plugin(info.info, lib_name)
+                result = prepare_cpp_plugin(info)
+                logger.info("Built %s in %.2fs", name, monotonic() - started)
+                return result
+            except BaseException:
+                shutil.rmtree(get_tmp_dir_for_compilation(info.info['SourceFile'], info.info['ClassName']),
+                              ignore_errors=True)
+                raise
+
+        def finish(index, result=None, error=None):
+            nonlocal completed
+            completed += 1
+            source, info = requests[index]
+            name = f"{lib_name}::{info.info['ClassName']}"
+            if error is None:
+                prepared[index] = result
+                logger.info("[build %d/%d] Ready: %s", completed, total, name,
+                            extra={"rpp_color": "yellow"})
+            else:
+                failed[index] = error
+                failures.append(error)
+                logger.error("[build %d/%d] Failed: %s: %s", completed, total, name, error)
+                warnings.warn(f"Failed to build plugin '{source}': {error}")
+            self._progress(progress, "plugin_builds", completed, total, name,
+                           "failed" if error else "succeeded", str(error) if error else "")
+
+        try:
+            # Only C++ compilation/inspection runs concurrently. Python validation
+            # and imports stay on the caller thread; Python publication is serial.
+            pool = ThreadPoolExecutor(max_workers=min(jobs, max(1, total)), thread_name_prefix="rpp-register")
+            try:
+                for index, (_, info) in enumerate(requests):
+                    if info.info["SourceLanguage"] == "cpp":
+                        futures[pool.submit(build, info)] = index
+                for index, (_, info) in enumerate(requests):
+                    if info.info["SourceLanguage"] != "cpp":
+                        try:
+                            self._validate_plugin_info(info, lib_name, persist_compiled_files=True)
+                        except Exception as error:
+                            finish(index, error=error)
+                        else:
+                            finish(index)
+                # Drain every worker before publishing, cleanup, or library rollback.
+                for future in as_completed(futures):
+                    index = futures[future]
+                    try:
+                        result = future.result()
+                    except Exception as error:
+                        finish(index, error=error)
+                    else:
+                        finish(index, result)
+                pool.shutdown(wait=True)
+            except BaseException as error:
+                # Executor.__exit__ waits for queued work too. Cancel it before
+                # joining, so Ctrl-C cannot start the next compiler in the queue.
+                stopping.set()
+                if isinstance(error, KeyboardInterrupt):
+                    logger.info("Registration interrupted; cancelling queued plugin builds")
+                pool.shutdown(wait=True, cancel_futures=True)
+                raise
+            if failed and throw:
+                raise failed[min(failed)]
+
+            self._progress(progress, "publish", 0, len(prepared))
+            for count, index in enumerate(sorted(prepared), 1):
+                _, info = requests[index]
+                name = f"{lib_name}::{info.info['ClassName']}"
+                try:
+                    options = {"prepared": prepared[index]} if prepared[index] is not None else {}
+                    self.register_plugin(info, lib_name, append_to_json=False, append_to_manifest=True, **options)
+                except Exception as error:
+                    failures.append(error)
+                    self._progress(progress, "publish", count - 1, len(prepared), name, "failed", str(error))
+                    logger.error("Failed to publish %s: %s", name, error)
+                    if throw:
+                        raise
+                    continue
+                logger.info("[publish %d/%d] Registered %s", count, len(prepared), name)
+                self._progress(progress, "publish", count, len(prepared), name, "succeeded")
+        finally:
+            results = [result for result in prepared.values() if result is not None]
+            # Interrupted callers still own successful builds not yet collected
+            # from as_completed(). The executor has joined before this cleanup.
+            results.extend(future.result() for future in futures if future.done()
+                           and not future.cancelled() and future.exception() is None)
+            discarded = set()
+            for result in results:
+                if id(result) not in discarded:
+                    result.discard()
+                    discarded.add(id(result))
+
+    def register_plugin_library(self, path, link_register=False, *, build_type: str | None = None,
+                                jobs: int = 4, progress=None):
         """Register a plugin library."""
+        if build_type is not None:
+            build_type = normalize_build_type(build_type)
         reg_path = rp.get_app_libraries_path()
         lib_path = Path(path).resolve()
         dest_path = Path(reg_path) / lib_path.name
@@ -570,7 +753,12 @@ class LibraryManager:
                 lib_path = dest_path
 
             self.ensure_library_structure(lib_path, lib_path.name)
-            self.refresh_plugin_library(lib_path.name, build_type=build_type)
+            options = {"build_type": build_type}
+            if jobs != 4:
+                options["jobs"] = jobs
+            if progress is not None:
+                options["progress"] = progress
+            self.refresh_plugin_library(lib_path.name, **options)
 
         return str(lib_path)
 
@@ -645,21 +833,30 @@ class LibraryManager:
         return self.register_plugin(info, lib_name)
 
     def _prepare_plugin_registration(self, plugin_file, lib_name, *, build_type=None,
-            declared_plugin_type=None):
+            declared_plugin_type=None, plugin_name=None):
         """Choose the build mode before validation so registration can reuse its binary."""
-        info = self._parse_plugin_info_from_file(plugin_file,
-                                                 declared_plugin_type=declared_plugin_type)
+        info = self._plugin_registration_request(plugin_file, lib_name, build_type=build_type,
+            declared_plugin_type=declared_plugin_type, plugin_name=plugin_name)
+        return self._validate_plugin_info(info, lib_name, persist_compiled_files=True)
+
+    def _plugin_registration_request(self, plugin_file, lib_name, *, build_type=None,
+                                     declared_plugin_type=None, plugin_name=None):
+        options = {"declared_plugin_type": declared_plugin_type}
+        if plugin_name is not None:
+            options["plugin_name"] = plugin_name
+        info = self._parse_plugin_info_from_file(plugin_file, **options)
         if build_type is None:
             registered = self._manifest_plugins(self.load_lib_manifest(lib_name))
             name = f"{lib_name}::{info.info['ClassName']}"
             build_type = registered.get(name, {}).get("BuildType")
-        info.build_type = build_type
+        info.build_type = normalize_build_type(build_type or rp.get_setting("BUILD_TYPE"))
         # Announce the final mode before validation starts its temporary builds.
         logger.info("Registering plugin %s::%s (%s)", lib_name,
                     info.info["ClassName"], build_type or rp.get_setting("BUILD_TYPE"))
-        return self._validate_plugin_info(info, lib_name, persist_compiled_files=True)
+        return info
 
-    def register_plugin(self, plugin_info: PluginInfo, lib_name: str, append_to_json=True, append_to_manifest=True):
+    def register_plugin(self, plugin_info: PluginInfo, lib_name: str, append_to_json=True, append_to_manifest=True,
+                        *, prepared=None):
         """Register a plugin in a library."""
 
         lib_path = self.get_library_path(lib_name)
@@ -669,7 +866,7 @@ class LibraryManager:
         plugin_info.info = apply_library_context_to_plugin(plugin_info.info, lib_name)
         logger.debug("Writing plugin registration for %s", plugin_info.info["PluginName"])
 
-        registration_result = p_reg_api.register_plugin(plugin_info)
+        registration_result = prepared.result if prepared is not None else p_reg_api.register_plugin(plugin_info)
         if not registration_result.success:
             raise ValueError(
                 f"Failed to register plugin '{plugin_info.info['Name']}' in library '{lib_name}': "
@@ -710,7 +907,11 @@ class LibraryManager:
                 rp.get_app_registry_plugin_json_path(plugin_info['PluginName']),
                 self._manifest_path(lib_name),
             ])
+        if prepared is not None:
+            metadata_files.append(prepared.destination)
         with restore_on_failure(files=metadata_files):
+            if prepared is not None:
+                prepared.publish()
             if append_to_json:
                 plugins_file = self._plugins_path(lib_path)
                 plugins_data = load_json5(Path(plugins_file))
