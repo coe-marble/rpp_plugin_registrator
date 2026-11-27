@@ -48,12 +48,16 @@ class MethodInfo:
 class FieldInfo:
     name: str
     type: TypeInfo
+    hint_size: Optional[int] = None
 
     def as_dict(self) -> Dict[str, Any]:
-        return {
+        result = {
             "Name": self.name,
             "Type": self.type.as_dict()
         }
+        if self.hint_size is not None:
+            result["HintSize"] = self.hint_size
+        return result
 
 @dataclass(frozen=True)
 class InterfaceInfo:

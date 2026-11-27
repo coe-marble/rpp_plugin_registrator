@@ -589,6 +589,40 @@ class TestScaffold:
         rp.reset_module()
         self.registrator_module.reset_module()
 
+    def test_scaffold_allocation_hints(self):
+        self.registrator_module.SCAFFOLD_LANGUAGES = ["python", "cpp"]
+        source = self.lib_h.path / "plugin_types" / "allocation.capnp"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text('''@0xe287d9bc1f6a5304;
+using Anot = import "rpp_common/anot.capnp";
+struct FixedSample {
+  value @0 :Float64;
+}
+struct Sample {
+  values @0 :List(Float64) $Anot.hintSize(6);
+  name @1 :Text $Anot.hintSize(15);
+  payload @2 :Data $Anot.hintSize(9);
+  flags @3 :List(Bool) $Anot.hintSize(65);
+  history @4 :List(FixedSample) $Anot.hintSize(2);
+}
+''', encoding="utf-8")
+
+        # Use the same registration and generation path as a real library refresh.
+        registry_api.register_plugin_type_from_source(source, library="testlib")
+
+        schema_header = self.cpp_scaffold_path / "capnp_gen/testlib/allocation.capnp.h"
+        assert schema_header.is_file()
+        header = (self.cpp_scaffold_path / "rpp_schema/testlib/Sample.hpp").read_text()
+        assert "Sample() : Sample(0) {}" in header
+        assert "explicit Sample(std::uint64_t initial_segment_words)" in header
+        assert "rpp::list_message_segment_words<double>(6) - 1" in header
+        assert "rpp::list_message_segment_words<std::uint8_t>(16) - 1" in header
+        assert "rpp::list_message_segment_words<std::uint8_t>(9) - 1" in header
+        assert "rpp::list_message_segment_words<bool>(65) - 1" in header
+        assert "rpp::list_message_segment_words<::rpp_schema::testlib::FixedSample::CapnpType>(2) - 1" in header
+        assert "rpp::message_segment_words(reader.totalSize().wordCount)" in header
+        assert (self.python_scaffold_path / "rpp_schema/testlib/Sample.py").is_file()
+
     def supporting_file_src(self):
         return """
 @0xaaaaaaaa00000003;

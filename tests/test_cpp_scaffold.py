@@ -124,3 +124,22 @@ def test_struct_headers_qualify_nested_wrappers_and_native_types(tmp_path, depen
     assert f"{qualified}::Const(reader_.getState()).as_struct()" in header
     assert f"{qualified}::Const(builder_.asReader().getState()).as_struct()" in header
     assert f"{qualified}::Const(capnp_history[i]).as_struct()" in header
+
+
+def test_generated_struct_sizes_owned_storage_and_accepts_capacity_hints(tmp_path):
+    scalar = TypeInfo(name="float64", kind="primitive")
+    fixed = StructInfo(name="FixedSample", fields=[
+        FieldInfo(name=name, type=scalar) for name in ("a", "b", "c", "d", "e", "f")
+    ])
+
+    scaffold_structs({fixed.name: fixed}, "allocation.capnp", "allocation_test", tmp_path)
+
+    header = (tmp_path / "cpp/rpp_schema/allocation_test/FixedSample.hpp").read_text()
+    assert "FixedSample() : FixedSample(0) {}" in header
+    assert "explicit FixedSample(std::uint64_t initial_segment_words)" in header
+    assert "default_content_words(), initial_segment_words)" in header
+    assert "return std::uint64_t{capnp::sizeInWords<CapnpType>()};" in header
+    assert "rpp::message_segment_words(reader.totalSize().wordCount)" in header
+    assert "std::make_unique<capnp::MallocMessageBuilder>()" not in header
+    # A borrowed child must keep using the parent's builder rather than owning a message.
+    assert "msg_builder_(nullptr), builder_(builder)" in header

@@ -3,9 +3,66 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import capnp
+
 from rpp_plugin_registrator import schema_paths
 from rpp_plugin_registrator.plugin_registrator import capnp as registration
 from rpp_plugin_registrator.plugin_scaffold import scaffold_capnp_stubs as scaffold
+
+
+def test_fresh_registries_keep_the_source_interface_identities(tmp_path, monkeypatch):
+    source = tmp_path / "plugin_types" / "controller.capnp"
+    source.parent.mkdir()
+    source.write_text('''@0xa6a4c6f624885b6a;
+struct State { value @0 :Float64; }
+interface Controller(T) { validate @0 (state :T) -> (ok :Bool); }
+interface MotionController2D extends(Controller(State)) {}
+''', encoding="utf-8")
+    description = SimpleNamespace(info={"Library": "testlib", "SourceFile": str(source)})
+
+    def interface_ids(path):
+        parser = capnp.SchemaParser()
+        loaded = parser.load(str(path), imports=["/usr/local/include", "/usr/include"])
+        return loaded.Controller.schema.node.id, loaded.MotionController2D.schema.node.id
+
+    expected_ids = interface_ids(source)
+    for registry_name in ("first", "second"):
+        import_root = tmp_path / registry_name / "registry" / "capnp"
+        monkeypatch.setattr(registration, "get_app_capnp_interfaces_path", lambda: import_root)
+        monkeypatch.setattr(schema_paths, "get_app_capnp_interfaces_path", lambda: import_root)
+
+        result = registration.register_capnp_plugin_type(description)
+
+        assert result.success
+        assert result.register_data.registry_plugin_type_file_id == 0xa6a4c6f624885b6a
+        registered = Path(result.register_data.registry_plugin_type_file)
+        assert interface_ids(registered) == expected_ids
+
+
+def test_refresh_preserves_an_existing_legacy_registry_identity(tmp_path, monkeypatch):
+    import_root = tmp_path / "registry" / "capnp"
+    monkeypatch.setattr(registration, "get_app_capnp_interfaces_path", lambda: import_root)
+    monkeypatch.setattr(schema_paths, "get_app_capnp_interfaces_path", lambda: import_root)
+    source = tmp_path / "plugin_types" / "controller.capnp"
+    source.parent.mkdir()
+    source.write_text('''@0xa6a4c6f624885b6a;
+interface Controller { validate @0 () -> (ok :Bool); }
+''', encoding="utf-8")
+    registered = import_root / "testlib" / source.name
+    registered.parent.mkdir(parents=True)
+    registered.write_text('''@0xec6dfc63306422d7;
+interface Controller {}
+''', encoding="utf-8")
+
+    result = registration.register_capnp_plugin_type(SimpleNamespace(info={
+        "Library": "testlib", "SourceFile": str(source),
+    }), override=True)
+
+    assert result.success
+    assert result.register_data.registry_plugin_type_file_id == 0xec6dfc63306422d7
+    updated = registered.read_text(encoding="utf-8")
+    assert registration.read_capnp_schema_id(updated) == "ec6dfc63306422d7"
+    assert "validate @0" in updated
 
 
 def test_registration_preserves_source_imports_and_resolves_registered_siblings(tmp_path, monkeypatch):

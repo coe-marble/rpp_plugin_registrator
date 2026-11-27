@@ -526,12 +526,43 @@ def make_as_struct_method_string(struct_name : str,
 
     return content
 
+def _capnp_list_element_type(field_type: TypeInfo, lib_name: str) -> str:
+    if field_type.kind == "struct":
+        wrapper = parse_type_name_from_type_info(field_type, lib_name=lib_name, fully_qualified=True)
+        return f"{wrapper}::CapnpType"
+    if field_type.kind == "list":
+        return f"capnp::List<{_capnp_list_element_type(field_type.element_type, lib_name)}>"
+    if field_type.kind == "primitive":
+        return {"text": "capnp::Text", "data": "capnp::Data"}.get(
+            field_type.name, PRIMITIVE_TYPE_MAP.get(field_type.name, field_type.name))
+    raise ValueError(f"Unsupported list element kind for hintSize: {field_type.kind}")
+
+
+def _struct_allocation_content(struct: StructInfo, lib_name: str) -> str:
+    terms = ["std::uint64_t{capnp::sizeInWords<CapnpType>()}"]
+    for field in struct.fields:
+        if field.hint_size is None:
+            continue
+        if field.type.kind == "list":
+            element = _capnp_list_element_type(field.type.element_type, lib_name)
+            size = field.hint_size
+        elif field.type.kind == "primitive" and field.type.name in ("text", "data"):
+            element = "std::uint8_t"
+            size = field.hint_size + (1 if field.type.name == "text" else 0)
+        else:
+            raise ValueError(f"Field {field.name}: hintSize requires a list, Text, or Data field")
+        # The parent's fixed section already contains this field's pointer.
+        terms.append(f"(rpp::list_message_segment_words<{element}>({size}) - 1)")
+    return " + ".join(terms)
+
+
 def scaffold_structs(structs: Dict[str, StructInfo],
         registry_plugin_type_file: str, lib_name: str, output_path: Path) -> None:
 
     generated_h_name = schema_relative_path(registry_plugin_type_file, lib_name).as_posix() + ".h"
 
     for struct_name, struct in structs.items():
+        allocation_content = _struct_allocation_content(struct, lib_name)
         struct_file_name = f"{struct_name}.hpp"
         if output_path.is_dir():
             file_path = output_path / "cpp" / "rpp_schema" / lib_name / struct_file_name
@@ -638,7 +669,9 @@ public:
                 return Const(this->reader_, this->message_lifetime_);
             }}
             static Const from_wire(schema::{lib_name}::{struct_name}::Reader reader) {{
-                auto message = std::make_unique<capnp::MallocMessageBuilder>();
+                // The reader can include child data and fields from newer schemas.
+                const auto words = rpp::message_segment_words(reader.totalSize().wordCount);
+                auto message = std::make_unique<capnp::MallocMessageBuilder>(words);
                 message->setRoot(reader);
                 schema::{lib_name}::{struct_name}::Reader copied_reader =
                     message->getRoot<schema::{lib_name}::{struct_name}>();
@@ -720,8 +753,12 @@ public:
     public:
         using IsRppStruct = void;
         using CapnpType = schema::{lib_name}::{struct_name};
-        {struct_name}()
-            : msg_builder_(std::make_unique<capnp::MallocMessageBuilder>()),
+        {struct_name}() : {struct_name}(0) {{}}
+        // The hint includes the root pointer and any anticipated child storage.
+        explicit {struct_name}(std::uint64_t initial_segment_words)
+            : msg_builder_(std::make_unique<capnp::MallocMessageBuilder>(
+                  rpp::message_segment_words(
+                      default_content_words(), initial_segment_words))),
               builder_(msg_builder_->initRoot<schema::{lib_name}::{struct_name}>()) {{}}
         {struct_name}(schema::{lib_name}::{struct_name}::Builder builder)
             : msg_builder_(nullptr), builder_(builder) {{}}
@@ -734,6 +771,12 @@ public:
         // Delete copy constructor and copy assignment operator
         {struct_name}(const {struct_name}&) = delete;
         {struct_name}& operator=(const {struct_name}&) = delete;
+
+    private:
+        static std::uint64_t default_content_words() {{
+            return {allocation_content};
+        }}
+    public:
 '''
 
         # Resize callbacks can outlive a temporary nested wrapper (e.g.

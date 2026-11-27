@@ -27,6 +27,7 @@ from .core import (
 
 PLUGIN_ANNOTATION_ID = "0xabcd000000000000"
 LIFECYCLE_STATE_ANNOTATION_ID = "0xabcde00000000000"
+HINT_SIZE_ANNOTATION_ID = "0xabcdef0000000000"
 
 
 def bind_lifecycle_state(interface, node, loaded):
@@ -170,14 +171,35 @@ def parse_capnp_plugin_type_from_type_dict(
         kind="primitive",
     )
 
+def _field_hint_size(field, field_type: TypeInfo) -> Optional[int]:
+    hints = [annotation.value.uint32 for annotation in field.proto.annotations
+             if hex(annotation.id) == HINT_SIZE_ANNOTATION_ID]
+    if not hints:
+        return None
+    if len(hints) != 1:
+        raise ValueError(f"Field {field.proto.name}: provide hintSize only once")
+    is_blob = field_type.kind == "primitive" and field_type.name in ("text", "data")
+    if field_type.kind != "list" and not is_blob:
+        raise ValueError(f"Field {field.proto.name}: hintSize requires a list, Text, or Data field")
+    hint = int(hints[0])
+    maximum = (1 << 29) - 1
+    if field_type.kind == "primitive" and field_type.name == "text":
+        maximum -= 1  # Cap'n Proto's byte count also includes the terminating NUL.
+    if hint > maximum:
+        raise ValueError(f"Field {field.proto.name}: hintSize exceeds Cap'n Proto field capacity")
+    return hint
+
+
 def build_struct_description(msg, struct_node, parser, dependencies) -> StructInfo:
     class_name = struct_node.displayName.split(':')[-1]
     fields = []
     for key, value in msg.schema.fields.items():
         field_name = key
+        field_type = parse_capnp_type_from_param(value, parser, dependencies)
         fields.append(FieldInfo(
             name=field_name,
-            type=parse_capnp_type_from_param(value, parser, dependencies),
+            type=field_type,
+            hint_size=_field_hint_size(value, field_type),
         ))
     return StructInfo(
         name=class_name,

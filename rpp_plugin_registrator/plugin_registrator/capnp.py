@@ -64,14 +64,13 @@ def register_capnp_plugin_type(
 
     # Copy the source file to the library's interface directory
     source_file_path = Path(info.get("SourceFile"))
-    # Overwrite the source file id
     source_text = source_file_path.read_text(encoding="utf-8")
 
-    # The generated sources of a schema that imports this file refer to its
-    # schema id. A new id would leave them pointing at a schema that no longer
-    # exists, so a file that is registered again keeps the id it already has.
-    registered_id = None
+    # A fresh registry must keep the source's wire identity too: C++ embeds it
+    # at compile time, while Python loads it from the registered file at runtime.
+    registered_id = int(read_capnp_schema_id(source_text), 16)
     if destination_file_path.exists():
+        # Keep legacy registry IDs when refreshing schemas already in use.
         registered_id = int(read_capnp_schema_id(
             destination_file_path.read_text(encoding="utf-8")), 16)
     source_text_override, new_id = overwrite_capnp_schema_id(
