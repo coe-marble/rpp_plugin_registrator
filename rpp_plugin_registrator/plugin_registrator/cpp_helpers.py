@@ -43,6 +43,32 @@ def get_cpp_imports_for_rpp() -> List[str]:
     paths = [str(Path(interfaces) / "cpp"), str(RPP_CPP_PATH / "include")]
     return paths
 
+
+def get_cpp_include_flags(include_dirs: List[str]) -> List[str]:
+    """Keep project diagnostics while treating ROS distribution headers as system headers."""
+    ros_include_root = None
+    if get_setting("USE_ROS2_COMPILATION") and not sys.platform.startswith("win"):
+        try:
+            import ament_index_python.packages as ament_packages
+        except ImportError:
+            pass  # Ordinary C++ builds do not require ROS package metadata.
+        else:
+            try:
+                share = Path(ament_packages.get_package_share_directory("rclpy"))
+                ros_include_root = (share.parent.parent / "include").resolve()
+            except ament_packages.PackageNotFoundError:
+                pass
+
+    flags = []
+    for directory in include_dirs:
+        if ros_include_root is not None and Path(directory).resolve().is_relative_to(ros_include_root):
+            # Suppress diagnostics originating inside vendor headers, without
+            # disabling deprecation warnings in plugin or generated RPP code.
+            flags.extend(["-isystem", str(directory)])
+        else:
+            flags.append(f"-I{directory}")
+    return flags
+
 def get_plugin_type_shared_library_path(
         plugin_type_library: str, plugin_type_class_name: str) -> Path:
     registry_path = get_app_registry_path()
@@ -276,7 +302,13 @@ def get_default_ros_dependencies(
                     for d in os.listdir(ros_base) \
                         if os.path.isdir(os.path.join(ros_base, d, d))])
     lib_dirs = [os.path.join(ros_directory, "lib")]
-    libs_to_link = ["rclcpp", "rcutils", "rosidl_runtime_c", "rosidl_typesupport_cpp"]
+    # rclcpp templates use QoS, tracing, and subscription statistics directly.
+    # The standalone plugin linker does not inherit CMake's transitive targets.
+    libs_to_link = [
+        "rclcpp", "rcl", "rmw", "tracetools", "rcutils",
+        "rosidl_runtime_c", "rosidl_typesupport_cpp",
+        "libstatistics_collector", "statistics_msgs__rosidl_typesupport_cpp",
+    ]
     return {
         "Name": "ros2",
         "IncludeDirs": include_dirs,

@@ -9,7 +9,7 @@ import warnings
 from pathlib import Path
 from dataclasses import dataclass
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
-from threading import Event
+from threading import Event, Lock
 from time import monotonic
 from rpp_plugin_registrator.build_profiles import normalize_build_type
 from rpp_plugin_registrator.registration_order import schema_registration_order
@@ -497,7 +497,7 @@ class LibraryManager:
     # Library Management Methods
     def refresh_plugin_library(self, lib_name, throw=True, *, build_type: str | None = None,
                                jobs: int = 4, progress=None):
-        """Register schema dependencies first; build plugins in parallel and publish serially."""
+        """Build types before plugins; fail fast when throw=True."""
         build_type = normalize_build_type(build_type or rp.get_setting("BUILD_TYPE"))
         started = monotonic()
         logger.debug("Refreshing library %s", lib_name)
@@ -613,12 +613,21 @@ class LibraryManager:
                 logger.exception("Registration progress observer failed")
 
     def _build_and_publish_plugins(self, requests, lib_name, jobs, progress, throw, failures):
-        prepared, failed, futures = {}, {}, {}
+        prepared, futures = {}, {}
         stopping = Event()
+        failure_lock = Lock()
+        first_failure = None
         completed, total = 0, len(requests)
         self._progress(progress, "plugin_builds", 0, total)
 
-        def build(info):
+        def stop(index, error):
+            nonlocal first_failure
+            with failure_lock:
+                if first_failure is None:
+                    first_failure = (index, error)
+                stopping.set()
+
+        def build(index, info):
             if stopping.is_set():
                 raise CancelledError()
             name = f"{lib_name}::{info.info['ClassName']}"
@@ -632,7 +641,9 @@ class LibraryManager:
                 result = prepare_cpp_plugin(info)
                 logger.info("Built %s in %.2fs", name, monotonic() - started)
                 return result
-            except BaseException:
+            except BaseException as error:
+                if throw:
+                    stop(index, error)
                 shutil.rmtree(get_tmp_dir_for_compilation(info.info['SourceFile'], info.info['ClassName']),
                               ignore_errors=True)
                 raise
@@ -647,7 +658,6 @@ class LibraryManager:
                 logger.info("[build %d/%d] Ready: %s", completed, total, name,
                             extra={"rpp_color": "yellow"})
             else:
-                failed[index] = error
                 failures.append(error)
                 logger.error("[build %d/%d] Failed: %s: %s", completed, total, name, error)
                 warnings.warn(f"Failed to build plugin '{source}': {error}")
@@ -660,23 +670,37 @@ class LibraryManager:
             pool = ThreadPoolExecutor(max_workers=min(jobs, max(1, total)), thread_name_prefix="rpp-register")
             try:
                 for index, (_, info) in enumerate(requests):
+                    if stopping.is_set():
+                        break
                     if info.info["SourceLanguage"] == "cpp":
-                        futures[pool.submit(build, info)] = index
+                        futures[pool.submit(build, index, info)] = index
                 for index, (_, info) in enumerate(requests):
+                    if stopping.is_set():
+                        break
                     if info.info["SourceLanguage"] != "cpp":
                         try:
                             self._validate_plugin_info(info, lib_name, persist_compiled_files=True)
                         except Exception as error:
+                            if throw:
+                                stop(index, error)
+                                index, error = first_failure
                             finish(index, error=error)
+                            if throw:
+                                raise error
                         else:
                             finish(index)
-                # Drain every worker before publishing, cleanup, or library rollback.
                 for future in as_completed(futures):
                     index = futures[future]
                     try:
                         result = future.result()
                     except Exception as error:
+                        if throw and first_failure is not None:
+                            # A skipped queued job may finish before the worker
+                            # that failed has finished cleaning its build directory.
+                            index, error = first_failure
                         finish(index, error=error)
+                        if throw:
+                            raise error
                     else:
                         finish(index, result)
                 pool.shutdown(wait=True)
@@ -688,9 +712,6 @@ class LibraryManager:
                     logger.info("Registration interrupted; cancelling queued plugin builds")
                 pool.shutdown(wait=True, cancel_futures=True)
                 raise
-            if failed and throw:
-                raise failed[min(failed)]
-
             self._progress(progress, "publish", 0, len(prepared))
             for count, index in enumerate(sorted(prepared), 1):
                 _, info = requests[index]

@@ -3,7 +3,7 @@
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from time import monotonic
 from typing import Callable
 
@@ -46,18 +46,29 @@ class TypeRegistrationBatch:
             return
         futures, prepared = {}, {}
         stopping = Event()
+        failure_lock = Lock()
+        first_failure = None
         cpp_count = sum(pending.compile_cpp for pending in self._types)
         if cpp_count:
             logger.info("Compiling %d C++ plugin type interfaces; compilation workers: %d",
                         cpp_count, min(self.jobs, cpp_count))
 
-        def build(pending):
+        def build(index, pending):
+            nonlocal first_failure
             if stopping.is_set():
                 raise CancelledError()
             name = pending.description.info["PluginTypeName"]
             logger.info("Building plugin type %s (%s)", name, pending.description.build_type)
             started = monotonic()
-            result = prepare_cpp_plugin_interface(pending.description)
+            try:
+                result = prepare_cpp_plugin_interface(pending.description)
+            except BaseException as error:
+                # Signal in the worker before it can pick up another queued job.
+                with failure_lock:
+                    if first_failure is None:
+                        first_failure = (index, error)
+                    stopping.set()
+                raise
             logger.info("Built plugin type %s in %.2fs", name, monotonic() - started)
             return result
 
@@ -67,15 +78,19 @@ class TypeRegistrationBatch:
         try:
             try:
                 for index, pending in enumerate(self._types):
+                    if stopping.is_set():
+                        break
                     if pending.compile_cpp:
-                        futures[pool.submit(build, pending)] = index
+                        futures[pool.submit(build, index, pending)] = index
                 for future in as_completed(futures):
                     index = futures[future]
                     try:
                         prepared[index] = future.result()
-                    except Exception:
+                    except BaseException as error:
+                        if first_failure is not None:
+                            index, error = first_failure
                         self.failed_source = Path(self._types[index].description.info["SourceFile"])
-                        raise
+                        raise error
                 pool.shutdown(wait=True)
             except BaseException:
                 stopping.set()

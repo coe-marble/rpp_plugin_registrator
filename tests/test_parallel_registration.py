@@ -258,10 +258,91 @@ def test_build_failure_joins_workers_cleans_stages_and_never_marks_complete(libr
                 library.manager.refresh_plugin_library("examples", jobs=2)
         else:
             library.manager.refresh_plugin_library("examples", jobs=2, throw=False)
-    assert set(finished) == set(library.names)
+    if throw:
+        assert {"First", "Second"} <= set(finished) <= set(library.names)
+    else:
+        assert set(finished) == set(library.names)
     assert library.published == ([] if throw else ["Second", "Third"])
     for stage in library.stages.values():
         stage.discard.assert_called_once_with()
+    library.manager._record_completed_library_registration_version.assert_not_called()
+
+
+@pytest.mark.parametrize("failure_stage", ["validation", "compilation"])
+def test_first_plugin_failure_stops_queued_builds(library, monkeypatch, failure_stage):
+    error = RuntimeError("first plugin failed")
+    compiler = Mock(side_effect=error if failure_stage == "compilation" else None)
+    if failure_stage == "validation":
+        library.manager._validate_plugin_info.side_effect = error
+    monkeypatch.setattr(libraries, "prepare_cpp_plugin", compiler)
+    events = []
+
+    with pytest.warns(UserWarning, match="first plugin failed"):
+        with pytest.raises(RuntimeError, match="first plugin failed") as caught:
+            library.manager.refresh_plugin_library("examples", jobs=1, progress=events.append)
+
+    assert caught.value is error
+    library.manager._validate_plugin_info.assert_called_once()
+    if failure_stage == "compilation":
+        compiler.assert_called_once()
+        assert compiler.call_args.args[0].info["ClassName"] == "First"
+    else:
+        compiler.assert_not_called()
+    library.manager.register_plugin.assert_not_called()
+    library.manager._record_completed_library_registration_version.assert_not_called()
+    assert events[-1].phase == "plugin_builds"
+    assert events[-1].item == "examples::First"
+    assert events[-1].status == "failed"
+
+
+def test_python_failure_cancels_queued_cpp_builds_and_cleans_running_stage(library, monkeypatch):
+    started, release = Event(), Event()
+    request = library.manager._plugin_registration_request.side_effect
+    error = ValueError("Python validation failed")
+    stage = Mock()
+    compiled = []
+
+    def mixed_request(*args, **kwargs):
+        info = request(*args, **kwargs)
+        if info.info["ClassName"] == "Second":
+            info.info["SourceLanguage"] = "python"
+        return info
+
+    def validate(info, *args, **kwargs):
+        if info.info["ClassName"] == "Second":
+            assert get_ident() == library.owner
+            assert started.wait(timeout=5)
+            raise error
+        return info
+
+    def build(info):
+        compiled.append(info.info["ClassName"])
+        started.set()
+        assert release.wait(timeout=5)
+        return stage
+
+    class Executor(ThreadPoolExecutor):
+        def shutdown(self, wait=True, *, cancel_futures=False):
+            if cancel_futures:
+                super().shutdown(wait=False, cancel_futures=True)
+                release.set()
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    monkeypatch.setattr(libraries, "ThreadPoolExecutor", Executor)
+    monkeypatch.setattr(libraries, "prepare_cpp_plugin", build)
+    library.manager._plugin_registration_request.side_effect = mixed_request
+    library.manager._validate_plugin_info.side_effect = validate
+    try:
+        with pytest.warns(UserWarning, match="Python validation failed"):
+            with pytest.raises(ValueError, match="Python validation failed") as caught:
+                library.manager.refresh_plugin_library("examples", jobs=1)
+    finally:
+        release.set()
+
+    assert caught.value is error
+    assert compiled == ["First"]
+    stage.discard.assert_called_once_with()
+    library.manager.register_plugin.assert_not_called()
     library.manager._record_completed_library_registration_version.assert_not_called()
 
 
@@ -408,6 +489,45 @@ def test_type_compile_failure_cleans_stages_and_prevents_all_publication_and_plu
     staged_types.writer.assert_not_called()
     library.manager.add_to_manifest.assert_not_called()
     library.manager._record_completed_library_registration_version.assert_not_called()
+    for stage in staged_types.stages.values():
+        stage.publish.assert_not_called()
+        stage.discard.assert_called_once_with()
+
+
+@pytest.mark.parametrize("failed_type", ["support", "base"])
+def test_first_type_compile_failure_stops_queued_types(
+        library, staged_types, monkeypatch, failed_type):
+    attempted = []
+    error = RuntimeError("first type compiler failed")
+
+    def build(info):
+        name = info.info["ClassName"]
+        attempted.append(name)
+        if name == failed_type:
+            raise error
+        stage = Mock()
+        staged_types.stages[name] = stage
+        return stage
+
+    compiler = Mock()
+    events = []
+    monkeypatch.setattr(type_builds, "prepare_cpp_plugin_interface", build)
+    monkeypatch.setattr(libraries, "prepare_cpp_plugin", compiler)
+    with pytest.raises(RuntimeError, match="first type compiler failed") as caught:
+        library.manager.refresh_plugin_library("examples", jobs=1, progress=events.append)
+
+    assert caught.value is error
+    assert attempted == library.type_order[:library.type_order.index(failed_type) + 1]
+    compiler.assert_not_called()
+    library.manager._plugin_registration_request.assert_not_called()
+    library.manager.add_to_manifest.assert_not_called()
+    library.manager.register_plugin.assert_not_called()
+    library.manager._record_completed_library_registration_version.assert_not_called()
+    staged_types.writer.assert_not_called()
+    assert not staged_types.published
+    assert events[-1].phase == "types"
+    assert events[-1].item == f"plugin_types/{failed_type}.capnp"
+    assert events[-1].status == "failed"
     for stage in staged_types.stages.values():
         stage.publish.assert_not_called()
         stage.discard.assert_called_once_with()
