@@ -23,6 +23,12 @@ from .templates.gdb_analyze_source import GDB_ANALYZE_SOURCE_TEMPLATE
 RPP_CPP_PATH = Path(__file__).parent.parent.parent.parent / "rpp_cpp"
 
 
+def _get_ros_rpp_cpp_prefix() -> Path:
+    from ament_index_python.packages import get_package_prefix
+
+    return Path(get_package_prefix("rpp_cpp"))
+
+
 def get_plugin_type_shared_library_flags(
         plugin_type_name: str) -> List[str]:
 
@@ -39,9 +45,8 @@ def get_plugin_type_shared_library_flags(
 
 def get_cpp_imports_for_rpp() -> List[str]:
     interfaces = get_app_interfaces_path()
-
-    paths = [str(Path(interfaces) / "cpp"), str(RPP_CPP_PATH / "include")]
-    return paths
+    runtime_root = _get_ros_rpp_cpp_prefix() if get_setting("USE_ROS2_COMPILATION") else RPP_CPP_PATH
+    return [str(interfaces / "cpp"), str(runtime_root / "include")]
 
 
 def get_cpp_include_flags(include_dirs: List[str]) -> List[str]:
@@ -81,7 +86,9 @@ def get_dependency_source_files_for_compilation(plugin_type_library: str, depend
     capnp_generated_dir = Path(interfaces) / "cpp" / "capnp_gen" / plugin_type_library
 
     files = [str(f) for f in sorted(capnp_generated_dir.rglob("*.c++")) if f.is_file()]
-    files += [str(RPP_CPP_PATH / "src" / "plugin_runtime.capnp.c++")]
+    # The ROS runtime library already exports the generated runtime schema.
+    if not get_setting("USE_ROS2_COMPILATION"):
+        files.append(str(RPP_CPP_PATH / "src" / "plugin_runtime.capnp.c++"))
     for dep in dependencies:
         lib_name, file_name = dep
         potential_file = Path(interfaces) / "cpp" / "capnp_gen" / lib_name / f"{file_name}.c++"
@@ -132,12 +139,7 @@ def get_rpp_cpp_shared_libraries() -> Tuple[str, List[str]]:
     if rpp_cpp_core_path is not None:
         return rpp_cpp_core_path, libraries
     elif get_setting("USE_ROS2_COMPILATION"):
-        from ament_index_python.packages import (
-            get_package_share_directory,
-        )
-        rclpy_info = get_package_share_directory("rpp_cpp")
-        rpp_cpp_core_path = Path(rclpy_info).parent.parent / "lib"
-        return str(rpp_cpp_core_path), libraries
+        return str(_get_ros_rpp_cpp_prefix() / "lib"), libraries
     else:
         raise ValueError("RPP_CPP_CORE_PATH environment variable is not set and USE_ROS2_COMPILATION is not set.")
 

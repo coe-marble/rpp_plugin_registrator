@@ -6,6 +6,8 @@ import shutil
 from typing import Any, Dict, Iterable, List, Optional
 import os
 
+import rpp_common
+
 from rpp_plugin_registrator.plugin_descriptors.core import (
     ParsePluginTypeData,
     PluginTypeInfo,
@@ -86,13 +88,15 @@ def _resolve_common_plugins_dir(common_plugins_dir: Optional[Path]) -> Path:
             )
         return resolved_path
 
-    # TODO: Consider using a more robust method to locate the default common plugins directory,
-    # possibly using environment variables or configuration files.
-    # Default to the 'rpp_common' directory relative to this file
-    default_common_plugins_dir = Path(__file__).parent.parent.parent \
-        / "rpp_common" / "rpp_common" / "common_plugin_types"
-
-    return default_common_plugins_dir
+    # Colcon installs rpp_common and the registrator into separate prefixes.
+    bundled_plugins_dir = Path(rpp_common.__file__).resolve().parent / "common_plugin_types"
+    for schema_name in ("anot.capnp", "msgs.capnp"):
+        schema_path = bundled_plugins_dir / "rpp_common" / schema_name
+        if not schema_path.is_file():
+            raise ValueError(
+                f"The installed rpp_common package is missing its bundled schema: '{schema_path}'"
+            )
+    return bundled_plugins_dir
 
 
 def _ensure_default_library(paths: Dict[str, Path], library_name: str) -> Path:
