@@ -100,7 +100,7 @@ def build_library_manifest_plugin_type_entry(
 ) -> Dict[str, Any]:
     path = str(Path(plugin["RegistryPluginTypeFile"])
                .relative_to(get_app_registry_path())),
-    return {
+    entry = {
         "Name": plugin["Name"],
         "PluginTypeName": plugin["PluginTypeName"],
         "Library": plugin["Library"],
@@ -108,6 +108,9 @@ def build_library_manifest_plugin_type_entry(
         "FullyQualifiedClassName": plugin["FullyQualifiedClassName"],
         "RegistryPluginTypeFile": path[0],
     }
+    if plugin.get("BuildType") is not None:
+        entry["BuildType"] = plugin["BuildType"]
+    return entry
 
 def build_library_manifest_plugin_entry(
     plugin: Dict[str, Any]
@@ -130,7 +133,7 @@ def build_library_manifest_plugin_entry(
 
 
 def build_registry_plugin_type_entry(info: Dict[str, Any]) -> Dict[str, Any]:
-    return {
+    entry = {
         "Id": info.get("Id"),
         "Name": info.get("Name"),
         "SourceFile": info.get("SourceFile"),
@@ -140,6 +143,9 @@ def build_registry_plugin_type_entry(info: Dict[str, Any]) -> Dict[str, Any]:
         "SourceLanguage": info.get("SourceLanguage"),
         "FullyQualifiedClassName": info.get("FullyQualifiedClassName"),
     }
+    if info.get("BuildType") is not None:
+        entry["BuildType"] = info["BuildType"]
+    return entry
 
 def build_registry_plugin_entry(info: Dict[str, Any]) -> Dict[str, Any]:
     return {

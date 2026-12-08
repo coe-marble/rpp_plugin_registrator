@@ -28,3 +28,6 @@ version = {attr = "rpp_plugin_registrator.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["rpp_plugin_registrator", "rpp_plugin_registrator.*"]
+
+[tool.setuptools.package-data]
+"rpp_plugin_registrator.qt" = ["plugin_manager.ui"]

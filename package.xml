@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>rpp_plugin_registrator</name>
-  <version>0.2.2</version>
+  <version>0.2.3</version>
   <description>RPP plugin registrator</description>
   <maintainer email="luka.mandic@fer.hr">RPP maintainers</maintainer>
   <license>Apache-2.0</license>

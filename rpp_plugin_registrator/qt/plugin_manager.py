@@ -109,9 +109,8 @@ class RPPPluginManager(QMainWindow):
     def __init__(self, lib_manager : LibraryManager, parent=None):
         QMainWindow.__init__(self, parent=parent)
 
-        ui_path = Path(__file__).resolve().parents[2] / "ui"
-        self.ui_path = str(ui_path) if ui_path is not None else ''
-        uic.loadUi(os.path.join(self.ui_path, 'plugin_manager.ui'), self)
+        ui_file = Path(__file__).with_name("plugin_manager.ui")
+        uic.loadUi(str(ui_file), self)
         self.lib_manager = lib_manager
         self.plugin_type_items = []
         self.do_in_progress = False
@@ -140,6 +139,9 @@ class RPPPluginManager(QMainWindow):
         self.pluginTypesTreeView.viewport().installEventFilter(self)
         # self.pluginTypesTreeView.itemClicked.connect(self.on_plugin_type_selected)
         self._init_plugin_table()
+        window_width = self.width()
+        sidebar_width = window_width * 2 // 7
+        self.libraryWorkspaceSplitter.setSizes([sidebar_width, window_width - sidebar_width])
 
         # on app click, remove active plugins
         self.openContextBtn.clicked.connect(self.open_context)
@@ -805,16 +807,20 @@ class RPPPluginManager(QMainWindow):
             self.refreshLibraryBtn.setEnabled(False)
 
     def _clear_library_information(self):
-        self.libraryVersionValue.setText("—")
-        self.registeredRegistratorVersionValue.setText("Not registered")
+        self._set_library_versions("—", "Not registered")
         self.libraryRefreshStatusValue.setText("No library selected")
         self._set_library_dependencies([])
 
+    def _set_library_versions(self, library_version, registered_version):
+        self.libraryVersionValue.setText(library_version)
+        self.libraryVersionValue.setToolTip(library_version)
+        self.registeredRegistratorVersionValue.setText(registered_version)
+        self.registeredRegistratorVersionValue.setToolTip(registered_version)
+
     def _show_library_information(self, library_name, status):
         library = next(entry for entry in self.libraries if entry['Name'] == library_name)
-        self.libraryVersionValue.setText(library.get('Version', '—'))
-        self.registeredRegistratorVersionValue.setText(
-            status.registered_version or "Not registered")
+        self._set_library_versions(
+            library.get('Version', '—'), status.registered_version or "Not registered")
         blocking_dependencies = status.blocking_dependencies
         self._set_library_dependencies(status.dependencies, blocking_dependencies)
         if blocking_dependencies:
@@ -845,7 +851,9 @@ class RPPPluginManager(QMainWindow):
             text = dependency
             if dependency in blocking:
                 text += " — update required"
-            self.libraryDependenciesLayout.addWidget(QLabel(text))
+            label = QLabel(text)
+            label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+            self.libraryDependenciesLayout.addWidget(label)
         self.libraryDependenciesLayout.addStretch()
 
 

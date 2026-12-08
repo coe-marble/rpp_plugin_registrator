@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -153,3 +154,47 @@ def test_missing_source_is_rejected_before_regeneration(registry):
 
     with pytest.raises(ValueError, match="Missing or unsupported registration source"):
         migration.plan_registry_migration(registry)
+
+
+@pytest.mark.parametrize("build_type,expected", [
+    (None, ["Debug", "OptimizedRelease", "Release"]),
+    ("RelWithDebInfo", ["RelWithDebInfo"] * 3),
+])
+def test_type_registration_selects_profiles_by_type_in_a_shared_schema(
+        registry, monkeypatch, build_type, expected):
+    from rpp_plugin_registrator import plugin_descriptors
+    from rpp_plugin_registrator.plugin_descriptors.core import PluginTypeMetadata
+
+    library = add_library(registry, "Consumer")
+    source = Path(library.path) / "interfaces.capnp"
+    names = ("First", "Second", "New")
+    parsed = SimpleNamespace(
+        plugins=[PluginTypeMetadata("capnp", name, name) for name in names],
+        interfaces={name: SimpleNamespace(methods=[], lifecycle_state=None) for name in names},
+    )
+    monkeypatch.setattr(plugin_descriptors, "parse_plugin_type_file",
+                        Mock(return_value=SimpleNamespace(is_valid=True, data=parsed)))
+    monkeypatch.setattr(migration.types, "register_plugin_type_supporting_file", Mock())
+    monkeypatch.setattr(migration.types, "validate_plugin_type", Mock(
+        return_value=SimpleNamespace(is_valid=True, validation_data=None)))
+    monkeypatch.setattr(migration.types, "register_plugin_type_dispatch", Mock(
+        return_value=SimpleNamespace(success=True, register_data=None)))
+    scaffold = Mock()
+    monkeypatch.setattr(migration.types, "scaffold_and_generate_from_description", scaffold)
+    monkeypatch.setattr(rp, "get_setting", lambda name: "Release")
+
+    registry_path = rp.get_app_registry_json_path()
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
+    registry_path.write_text(json.dumps({"PluginTypes": {"Consumer::First": {"BuildType": "Debug"}}}))
+    second_type_record = rp.get_app_registry_plugin_type_json_path("Consumer::Second")
+    second_type_record.parent.mkdir(parents=True, exist_ok=True)
+    second_type_record.write_text(json.dumps({"BuildType": "OptimizedRelease"}))
+
+    entries = migration.types.register_plugin_type_from_source(
+        source, "Consumer", override=True, build_type=build_type)
+
+    assert [call.args[0].build_type for call in scaffold.call_args_list] == expected
+    assert [entry["BuildType"] for entry in entries] == expected
+    registered_types = migration.types.load_registry()["PluginTypes"]
+    assert [registered_types[f"Consumer::{name}"]["BuildType"] for name in names] == expected
+    assert json.loads(second_type_record.read_text())["BuildType"] == expected[1]

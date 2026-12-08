@@ -497,8 +497,9 @@ class LibraryManager:
     # Library Management Methods
     def refresh_plugin_library(self, lib_name, throw=True, *, build_type: str | None = None,
                                jobs: int = 4, progress=None):
-        """Build types before plugins; fail fast when throw=True."""
-        build_type = normalize_build_type(build_type or rp.get_setting("BUILD_TYPE"))
+        """Build types before plugins, reusing recorded profiles unless overridden."""
+        if build_type is not None:
+            build_type = normalize_build_type(build_type)
         started = monotonic()
         logger.debug("Refreshing library %s", lib_name)
         path = self.get_library_path(lib_name)
@@ -526,7 +527,7 @@ class LibraryManager:
             raise ValueError(f"Failed to load plugins.json for library '{lib_name}': {e}")
 
         logger.info("Refreshing library %s (profile: %s; compile jobs: %d)",
-                    lib_name, build_type, jobs)
+                    lib_name, build_type or "recorded profiles or registry default", jobs)
         type_entries = plugins.get(LIBRARY_PLUGIN_TYPES_KEY, [])
         bootstrap_library_path = rp.get_app_libraries_path() / lib_name
         if not type_entries and source_root == bootstrap_library_path.resolve():
@@ -554,7 +555,7 @@ class LibraryManager:
             for index, plugin_type_path in enumerate(ordered, 1):
                 source_label = relative_source(plugin_type_path)
                 self._progress(progress, "types", 0, len(ordered), source_label)
-                logger.info("[types %d/%d] Preparing %s (%s)", index, len(ordered), source_label, build_type)
+                logger.info("[types %d/%d] Preparing %s", index, len(ordered), source_label)
                 infos = ptyp_reg_api.register_plugin_type_from_source(
                     plugin_type_path, lib_name, override=True, build_type=build_type, type_builds=type_builds)
                 prepared_sources.append((source_label, infos))
@@ -870,6 +871,10 @@ class LibraryManager:
             registered = self._manifest_plugins(self.load_lib_manifest(lib_name))
             name = f"{lib_name}::{info.info['ClassName']}"
             build_type = registered.get(name, {}).get("BuildType")
+            if not build_type:
+                record_path = rp.get_app_registry_plugin_json_path(name)
+                if record_path.is_file():
+                    build_type = load_json5(record_path).get("BuildType")
         info.build_type = normalize_build_type(build_type or rp.get_setting("BUILD_TYPE"))
         # Announce the final mode before validation starts its temporary builds.
         logger.info("Registering plugin %s::%s (%s)", lib_name,

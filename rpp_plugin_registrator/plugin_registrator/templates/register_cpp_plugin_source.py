@@ -3,6 +3,7 @@ REGISTER_CPP_PLUGIN_SOURCE_TEMPLATE = """
 #include <{source_file}>
 #include <map>
 #include "rpp_cpp/parameter_description.hpp"
+#include "rpp_cpp/plugin_def.hpp"
 
 template <typename T, typename = std::void_t<>>
 struct rpp_components_extractor {{
@@ -24,6 +25,10 @@ struct rpp_parameters_extractor<T, std::void_t<decltype(T::PARAMETERS)>> {{
     static const std::vector<rpp::params::ParameterDescription>* get() {{ return &T::PARAMETERS; }}
 }};
 
+
+extern "C" std::uint32_t rpp_cpp_plugin_abi_version() {{
+    return rpp::cpp_plugin_abi_version;
+}}
 
 extern "C" {plugin_type}* create_plugin() {{
         return new {lib_namespace}{class_name}();

@@ -173,6 +173,38 @@ def test_library_refresh_applies_one_build_type_to_all_plugins(monkeypatch, tmp_
     manager._record_completed_library_registration_version.assert_not_called()
 
 
+def test_refresh_preserves_different_plugin_build_types_by_default(monkeypatch, tmp_path):
+    import rpp_plugin_registrator.library_manager as library_manager
+    from rpp_plugin_registrator.plugin_descriptors.core import PluginInfo
+
+    sources = [tmp_path / f"{name}.py" for name in ("first", "second", "new")]
+    for source in sources:
+        source.touch()
+    (tmp_path / "plugins.json").write_text(json.dumps({
+        "Plugins": [{"Path": source.name} for source in sources]}))
+
+    manager = library_manager.LibraryManager.__new__(library_manager.LibraryManager)
+    manager.get_library_path = Mock(return_value=tmp_path)
+    manager.is_valid_plugin_library = Mock(return_value=True)
+    manager.load_lib_manifest = Mock(return_value={"Plugins": {
+        "examples::first": {"BuildType": "Debug"},
+        "examples::second": {"BuildType": "OptimizedRelease"},
+    }})
+    manager._parse_plugin_info_from_file = Mock(side_effect=lambda source, **kwargs: PluginInfo(
+        info={"ClassName": source.stem, "SourceLanguage": "python"}))
+    manager._build_and_publish_plugins = Mock()
+    manager._record_completed_library_registration_version = Mock()
+    monkeypatch.setattr(library_manager, "compute_library_registration_status",
+                        lambda *args: SimpleNamespace(blocking_dependencies=[]))
+    monkeypatch.setattr(library_manager.rp, "get_setting", lambda name: "Release")
+    monkeypatch.setattr(library_manager.rp, "RPP_HOME", tmp_path)
+
+    manager.refresh_plugin_library("examples")
+
+    requests = manager._build_and_publish_plugins.call_args.args[0]
+    assert [info.build_type for _, info in requests] == ["Debug", "OptimizedRelease", "Release"]
+
+
 @pytest.mark.parametrize("profile", ["Debug", "Release", "OptimizedRelease"])
 @pytest.mark.parametrize("staged_registration", [False, True])
 def test_plugin_type_compilation_honors_explicit_build_type(

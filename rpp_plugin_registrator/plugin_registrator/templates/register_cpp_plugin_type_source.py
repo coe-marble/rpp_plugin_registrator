@@ -3,6 +3,11 @@ REGISTER_CPP_PLUGIN_TYPE_SOURCE_TEMPLATE = """
 #include <{plugin_type_source_file}>
 #include <rpp_plugin_types/{lib_name}/{class_name}_Adapter_Client.hpp>
 #include <rpp_plugin_types/{lib_name}/{class_name}_Adapter_Server.hpp>
+#include "rpp_cpp/plugin_def.hpp"
+
+extern "C" std::uint32_t rpp_cpp_plugin_abi_version() {{
+    return rpp::cpp_plugin_abi_version;
+}}
 
 extern "C" rpp::ServerAdapter* create_plugin_server(
         std::shared_ptr<rpp::RppLogger> logger) {{

@@ -39,6 +39,9 @@ def gui(monkeypatch):
         def statusBar(self):
             return self._status_bar
 
+        def width(self):
+            return 905
+
         def findChildren(self, widget_type):
             return self._buttons
 
