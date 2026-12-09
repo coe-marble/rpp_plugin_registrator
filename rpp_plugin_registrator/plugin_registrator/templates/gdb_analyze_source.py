@@ -245,7 +245,9 @@ def parse_plugin_source(symbol):
                 name,
                 param["defaultValue"]
             )
-            description["read_only"] = bool(int(param["read_only"]))
+            # Older rpp_cpp builds do not declare a read-only flag.
+            if any(field.name == "read_only" for field in param.type.strip_typedefs().fields()):
+                description["read_only"] = bool(int(param["read_only"]))
             result["Parameters"][name] = description
     except Exception as e:
         msg = str(e)
