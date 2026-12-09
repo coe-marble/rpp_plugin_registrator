@@ -241,10 +241,12 @@ def parse_plugin_source(symbol):
                 param["name"]
             )
 
-            result["Parameters"][name] = parse_parameter_value(
+            description = parse_parameter_value(
                 name,
                 param["defaultValue"]
             )
+            description["read_only"] = bool(int(param["read_only"]))
+            result["Parameters"][name] = description
     except Exception as e:
         msg = str(e)
         if not "There is no field named PARAMETERS" in msg:
