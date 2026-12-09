@@ -9,12 +9,11 @@ rpp library register /path/to/library --link --jobs 4 --build-type OptimizedRele
 rpp library refresh my_library --jobs 4 --build-type ReleaseWithSymbols
 ```
 
-After generator updates, refresh `rpp_common` before its consumers:
+The CLI refreshes libraries in the order given and stops on the first failure.
+After generator updates, list `rpp_common` before its consumers:
 
 ```bash
-rpp library refresh rpp_common --jobs 4
-rpp library refresh more_dynamics --jobs 4
-rpp library refresh more_sensors --jobs 4
+rpp library refresh rpp_common more_dynamics more_sensors --jobs 4
 ```
 
 Initialization copies bundled schemas into each standalone library's
@@ -43,8 +42,9 @@ schema parsing, generation and registry publication stay on the caller thread.
 | OptimizedRelease | `-O3 -DNDEBUG` | `/O2 /DNDEBUG` |
 
 `RelWithDebInfo` is accepted as an alias for ReleaseWithSymbols and remains the
-stored name for compatibility. MSVC has no `/O3` option. Without an explicit CLI
-profile, library registration and refresh use the registry default.
+stored name for compatibility. MSVC has no `/O3` option. The registry default
+is `Release`. CLI refreshes reuse recorded profiles and use the registry
+default when a profile has not been recorded.
 Release builds use a temporary symbol-rich build for metadata inspection before
 the final optimized build.
 

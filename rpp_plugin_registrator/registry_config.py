@@ -12,7 +12,7 @@ RPP_HOME = Path(
 INITIALIZED_MARKER_FILENAME = ".initialized"
 USE_ROS2_COMPILATION = False
 RPP_CPP_CORE_PATH = None
-BUILD_TYPE = "RelWithDebInfo"
+BUILD_TYPE = "Release"
 
 LIBRARY_PACKAGE_FILENAME = "package.json"
 LIBRARY_PLUGINS_FILENAME = "plugins.json"

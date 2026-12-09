@@ -13,7 +13,7 @@ from rpp_plugin_registrator.library_registration_status import (
     compute_library_registration_status,
 )
 from rpp_plugin_registrator.registrator_version import current_registrator_version, is_newer_version
-from rpp_plugin_registrator.registry_config import LIBRARY_REGISTRATOR_VERSION_KEY
+from rpp_plugin_registrator.registry_config import BUILD_TYPE, LIBRARY_REGISTRATOR_VERSION_KEY
 from rpp_plugin_registrator.qt.qt_utils import do_in_thread, open_file_in_editor, open_folder
 from rpp_plugin_registrator.build_profiles import BUILD_PROFILES, build_type_label, compiler_flags
 from rpp_common.logger import RppLogger
@@ -165,7 +165,7 @@ class RPPPluginManager(QMainWindow):
             self.libraryBuildTypeComboBox.addItem(label, profile)
             self.libraryBuildTypeComboBox.setItemData(self.libraryBuildTypeComboBox.count() - 1,
                 " ".join(compiler_flags(profile, windows=os.name == "nt")), QtCore.Qt.ItemDataRole.ToolTipRole)
-        self.libraryBuildTypeComboBox.setCurrentIndex(self.libraryBuildTypeComboBox.findData("Release"))
+        self.libraryBuildTypeComboBox.setCurrentIndex(self.libraryBuildTypeComboBox.findData(BUILD_TYPE))
         self.registrationProgressBar = QProgressBar(self)
         self.registrationProgressBar.setRange(0, 1)
         self.registrationProgressBar.hide()

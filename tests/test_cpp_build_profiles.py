@@ -211,7 +211,7 @@ def test_plugin_type_compilation_honors_explicit_build_type(
         monkeypatch, tmp_path, profile, staged_registration):
     from rpp_plugin_registrator.plugin_descriptors.core import PluginTypeInfo
 
-    # The GUI selection must win over the CLI's RelWithDebInfo default.
+    # An explicit GUI selection must win over the configured registry profile.
     monkeypatch.setattr(cpp, "get_setting", lambda name: "RelWithDebInfo")
     monkeypatch.setattr(cpp, "get_app_interfaces_path", lambda: tmp_path)
     staged = tmp_path / "staged"
