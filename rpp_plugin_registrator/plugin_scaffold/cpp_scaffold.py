@@ -1030,6 +1030,7 @@ def scaffold_structs(structs: Dict[str, StructInfo],
         content = f'''#pragma once
 #include <rpp_cpp/list_definitions.hpp>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <map>
 #include "capnp_gen/{lib_name}/{generated_h_name}"
@@ -1134,6 +1135,7 @@ public:
 '''
 
         # FIELD ACCESSORS
+        field_names = {field.name for field in struct.fields}
         for field in struct.fields:
             field_type = parse_type_name_from_type_info(field.type, lib_name=lib_name, fully_qualified=True)
             field_name = field.name
@@ -1162,6 +1164,14 @@ public:
                     getter_suffix = ""
                     if field_type == "std::string":
                         getter_suffix = ".cStr()"
+                        if f"{field_name}View" not in field_names:
+                            content += f'''
+            // Borrows text for the lifetime of the backing message.
+            inline std::string_view {field_name}View() const {{
+                const auto text = reader_.get{field_name_pascal}();
+                return {{text.begin(), text.size()}};
+            }}
+'''
                     content += f'''
             inline {field_type} {field_name}() const {{ return reader_.get{field_name_pascal}(){getter_suffix}; }}\n
 '''

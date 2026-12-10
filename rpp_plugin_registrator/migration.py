@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import shutil
 import tempfile
+from time import monotonic
 
 from . import plugin_type_registrator as types
 from . import registry_config as rp
@@ -158,8 +159,11 @@ def migrate_registry(manager, *, progress=print, restore_on_error=True) -> Path:
     progress(f"Registry backup: {snapshot}")
     try:
         manager._source_registered_libraries()
-        for name in plan.libraries:
-            progress(f"Migrating {name} to registrator {plan.target_version}")
+        total = len(plan.libraries)
+        for index, name in enumerate(plan.libraries, start=1):
+            position = f"[{index}/{total}]"
+            progress(f"{position} Starting {name}")
+            started = monotonic()
             if name in plan.native_sources:
                 library_path = types._ensure_default_library(types.get_rpp_paths(), name)
                 local_sources = types.copy_bundled_plugin_types(library_path, plan.native_sources[name])
@@ -168,6 +172,7 @@ def migrate_registry(manager, *, progress=print, restore_on_error=True) -> Path:
                 manager._record_completed_library_registration_version(name)
             else:
                 manager.refresh_plugin_library(name)
+            progress(f"{position} Finished {name} in {monotonic() - started:.2f}s")
     except BaseException as error:
         if not restore_on_error:
             progress(f"Registry left in migration state; backup retained at: {snapshot}")

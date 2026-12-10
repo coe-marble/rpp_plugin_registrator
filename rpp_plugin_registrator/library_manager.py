@@ -1040,52 +1040,45 @@ class LibraryManager:
             if throw_if_not_found:
                 raise e
             return
-        succ = p_reg_api.unregister_plugin(info)
-        if not succ:
-            raise ValueError(
-                f"Failed to unregister plugin '{plugin_name}' from library '{lib_name}'")
+        # A registered plugin can outlive its source declaration after a rename
+        # or removal. The registry descriptor identifies the registration.
+        plugin_path = rp.get_app_registry_plugin_json_path(plugin_name)
+        metadata_files = [plugin_path]
+        manifest_path = self._manifest_path(lib_name)
+        manifest_data = None
+        if remove_from_manifest and manifest_path.is_file():
+            manifest = self.load_lib_manifest(lib_path)
+            registered = self._manifest_plugins(manifest)
+            if plugin_name in registered:
+                del registered[plugin_name]
+                manifest_data = manifest
+                metadata_files.append(manifest_path)
 
-        # unregister from manifest
-        if remove_from_manifest:
-            manifest_data = self.load_lib_manifest(lib_path)
-            registry = self._manifest_plugins(manifest_data)
-            found = False
-            if plugin_name in registry:
-                del registry[plugin_name]
-                found = True
-
-            if throw_if_not_found and not found:
-                raise ValueError(f"Plugin '{plugin_name}' not found in library '{lib_name}'")
-
-        if remove_from_json:
-            # unregister from plugins.json
-            plugins_file = self._plugins_path(lib_path)
-            plugins_data = load_json5(Path(plugins_file))
-            existing_plugins = plugins_data.get(LIBRARY_PLUGINS_KEY, [])
-            matching_entries = [
-                entry for entry in existing_plugins
-                if self._entry_plugin_name(entry, lib_name) == plugin_name
-            ]
-            found = bool(matching_entries)
-            plugins_data[LIBRARY_PLUGINS_KEY] = [
+        plugins_file = Path(self._plugins_path(lib_path))
+        plugins_data = None
+        if remove_from_json and plugins_file.is_file():
+            declarations = load_json5(plugins_file)
+            existing_plugins = self._normalize_registration_entries(
+                declarations.get(LIBRARY_PLUGINS_KEY, []))
+            remaining = [
                 entry for entry in existing_plugins
                 if self._entry_plugin_name(entry, lib_name) != plugin_name
             ]
+            if len(remaining) != len(existing_plugins):
+                declarations[LIBRARY_PLUGINS_KEY] = remaining
+                plugins_data = declarations
+                metadata_files.append(plugins_file)
 
-            if throw_if_not_found and not found:
-                raise ValueError(f"Plugin '{plugin_name}' "
-                    + f"not found in library '{lib_name}' plugins.json")
-
-        # unregister from registry
-        plugin_path = rp.get_app_registry_plugin_json_path(plugin_name)
-        if os.path.isfile(plugin_path):
-            os.remove(plugin_path)
-
-        # save to disk after all changes
-        if remove_from_json:
-            write_json(Path(plugins_file), plugins_data, indent=4, sort_keys=False)
-        if remove_from_manifest:
-            self.save_lib_manifest(lib_path, manifest_data)
+        with restore_on_failure(files=metadata_files):
+            if plugins_data is not None:
+                write_json(plugins_file, plugins_data, indent=4, sort_keys=False)
+            if manifest_data is not None:
+                self.save_lib_manifest(lib_path, manifest_data)
+            plugin_path.unlink(missing_ok=True)
+            # Remove the compiled binary last, after metadata writes succeed.
+            if not p_reg_api.unregister_plugin(info):
+                raise ValueError(
+                    f"Failed to unregister plugin '{plugin_name}' from library '{lib_name}'")
 
     @staticmethod
     def _normalize_registration_entries(entries):

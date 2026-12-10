@@ -119,6 +119,7 @@ def test_success_regenerates_native_then_refreshes_users_and_keeps_backup(
     before = snapshot(rp.RPP_HOME)
     operations = []
     registered_sources = []
+    progress = []
 
     def register_type(source, name, **kwargs):
         operations.append(name)
@@ -133,9 +134,13 @@ def test_success_regenerates_native_then_refreshes_users_and_keeps_backup(
 
     monkeypatch.setattr(registry, "refresh_plugin_library", record_refresh)
     backup = migration.migrate_registry(
-        registry, progress=lambda _: None, restore_on_error=restore_on_error)
+        registry, progress=progress.append, restore_on_error=restore_on_error)
 
     assert operations == ["rpp_common", "Consumer"]
+    assert progress[1] == "[1/2] Starting rpp_common"
+    assert progress[2].startswith("[1/2] Finished rpp_common in ")
+    assert progress[3] == "[2/2] Starting Consumer"
+    assert progress[4].startswith("[2/2] Finished Consumer in ")
     assert snapshot(backup) == before
     native_library = Path(registry.get_library_path("rpp_common"))
     assert registered_sources == [native_library / "plugin_types" / "anot.capnp"]

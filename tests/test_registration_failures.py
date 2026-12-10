@@ -255,6 +255,22 @@ def test_failed_unregistration_keeps_existing_registration(registry, monkeypatch
     assert files_under(registry.home) == before
 
 
+def test_unregister_removed_plugin_declaration(registry, monkeypatch):
+    registry.manager.register_plugin(registry.plugin, "TestLib")
+    declarations = registry.library / "plugins.json"
+    original = b'{"Plugins": [], "PluginTypes": []}\n'
+    declarations.write_bytes(original)
+    backend = Mock(return_value=True)
+    monkeypatch.setattr(libraries.p_reg_api, "unregister_plugin", backend)
+
+    registry.manager.unregister_plugin("TestLib::Controller")
+
+    backend.assert_called_once()
+    assert not rp.get_app_registry_plugin_json_path("TestLib::Controller").exists()
+    assert "TestLib::Controller" not in registry.manager.load_lib_manifest(registry.library)["Plugins"]
+    assert declarations.read_bytes() == original
+
+
 def test_validation_rejection_does_not_reach_backend_or_change_files(registry, monkeypatch):
     monkeypatch.setattr(libraries, "parse_plugin_file", Mock(return_value=SimpleNamespace(
         is_valid=True, data=SimpleNamespace(plugins=[registry.plugin.info]),
