@@ -16,6 +16,7 @@ SOURCE_TEMPLATE = """
 #include "rpp_cpp/capnp_server.hpp"
 #include "rpp_cpp/context.hpp"
 #include "rpp_cpp/logger.hpp"
+$capability_includes
 
 namespace ${lib_name}::hidden{
 
@@ -25,11 +26,13 @@ class ${class_name}_Adapter_Server
 {
 
 private:
+$capability_module
     ${lib_name}::${class_name}* backend_;
     std::shared_ptr<rpp::ServerAdapterParams> params_ = nullptr;
     std::shared_ptr<rpp::RppLogger> logger_;
     rpp::ServerAdapterInfo info_;
     std::unique_ptr<rpp::runtime::CapnpServer> rpc_server_ = nullptr;
+$capability_members
 
 public:
 
@@ -67,6 +70,7 @@ public:
         if (!params) {
             throw std::invalid_argument("Params cannot be null");
         }
+$capability_rebind
         params_ = params;
         info_.name = params->name;
         info_.plugin_name = params->plugin_name;
@@ -81,6 +85,7 @@ public:
     }
 
     void close_adapter_server__() override {
+$capability_reset
         RPP_LOG_DEBUG(*logger_, "Stopping adapter RPC server: component=%s.",
                       info_.name.c_str());
         rpc_server_.reset();

@@ -2,12 +2,83 @@ import pytest
 
 from rpp_plugin_registrator.plugin_descriptors.core import FieldInfo, StructInfo, TypeInfo
 from rpp_plugin_registrator.plugin_scaffold.cpp_scaffold import (
+    create_function_prototype,
     generate_methods_for_foreign_language_adapter_client,
     generate_methods_for_foreign_language_adapter_server,
     scaffold_structs,
 )
 
 
+def test_capability_input_uses_native_handle_and_rpc_bridge():
+    methods = [
+        {"Name": "bindReader", "Params": [
+            {"Name": "reader", "Type": {"Kind": "interface", "Name": "ValueReader"}},
+        ], "Results": []},
+        {"Name": "readBoundValue", "Params": [], "Results": [
+            {"Name": "value", "Type": {"Kind": "primitive", "Name": "uint32"}},
+        ]},
+    ]
+
+    signature, _ = create_function_prototype(methods[0])
+    assert signature == "void bindReader(std::shared_ptr<ValueReader> reader)"
+    client = generate_methods_for_foreign_language_adapter_client(methods, "test_capability")
+    assert "request.setReader(::test_capability::hidden::export_capability_ValueReader" in client
+    server = generate_methods_for_foreign_language_adapter_server(
+        "test_capability", "CapabilityConsumer", methods, with_capability_inputs=True)
+    assert "::test_capability::hidden::import_input_ValueReader" in server
+    assert server.count("capability_calls_.submit(") == 2
+    assert "return backend->readBoundValue();" in server
+
+
+def test_capability_dispatch_copies_borrowed_payloads_at_thread_boundaries():
+    sample = {
+        "Name": "Sample",
+        "Kind": "struct",
+        "CapnpTypeDisplayName": "capability.capnp:Sample",
+    }
+    values = {"Kind": "list", "ElementType": {"Kind": "primitive", "Name": "uint32"}}
+    fields = [
+        {"Name": "sample", "Type": sample},
+        {"Name": "values", "Type": values},
+        {"Name": "cells", "Type": {"Kind": "primitive", "Name": "data"}},
+        {"Name": "label", "Type": {"Kind": "primitive", "Name": "text"}},
+    ]
+    methods = [
+        {"Name": "bindReader", "Params": [
+            {"Name": "reader", "Type": {"Kind": "interface", "Name": "ValueReader"}},
+        ], "Results": []},
+        {"Name": "readSample", "Params": fields, "Results": fields},
+    ]
+
+    client = generate_methods_for_foreign_language_adapter_client(methods, "test_capability")
+    assert "copy_capability_payload<rpp::DataConst>(response.getCells())" in client
+    assert "copy_capability_text(response.getLabel())" in client
+    assert "request.setLabel(kj::StringPtr(label.data(), label.size()))" in client
+    server = generate_methods_for_foreign_language_adapter_server(
+        "test_capability", "CapabilityConsumer", methods, with_capability_inputs=True)
+    sample_wrapper = "::rpp_schema::test_capability::Sample::Const"
+    assert f"copy_capability_payload<{sample_wrapper}>(context.getParams().getSample())" in server
+    assert "copy_capability_payload<rpp::ListConst<uint32_t>>(context.getParams().getValues())" in server
+    assert f"copy_capability_payload<{sample_wrapper}>(static_cast<" in server
+    assert "copy_capability_payload<rpp::DataConst>(static_cast<capnp::Data::Reader>" in server
+
+
+def test_cpp_adapters_export_and_import_a_self_typed_interface_return():
+    method = {
+        "Name": "funcWithInterfaceReturn",
+        "Params": [],
+        "Results": [
+            {"Name": "result", "Type": {"Kind": "interface", "Name": "TestInterfaceAll"}},
+        ],
+    }
+
+    signature, _ = create_function_prototype(method)
+    assert signature == "std::shared_ptr<TestInterfaceAll> funcWithInterfaceReturn()"
+    client = generate_methods_for_foreign_language_adapter_client([method], "rpp_testing")
+    assert "response.hasResult() ? ::rpp_testing::hidden::import_result_TestInterfaceAll(" in client
+    server = generate_methods_for_foreign_language_adapter_server(
+        "rpp_testing", "TestInterfaceAll", [method], with_capability_results=True)
+    assert "context.getResults().setResult(::rpp_testing::hidden::export_capability_TestInterfaceAll(" in server
 @pytest.mark.parametrize("method_name, context_name", [
     ("commandMap", "CommandMapContext"),
     ("feedbackMap", "FeedbackMapContext"),

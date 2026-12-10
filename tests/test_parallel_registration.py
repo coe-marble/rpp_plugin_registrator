@@ -89,7 +89,8 @@ def test_empty_bootstrap_library_refresh_includes_shared_schemas(library, monkey
         'using Msgs = import "rpp_common/msgs.capnp";\n')
     library.manager.get_library_path.return_value = library_path
     monkeypatch.setattr(libraries.rp, "get_app_libraries_path", lambda: libraries_path)
-    monkeypatch.setattr(libraries.ptyp_reg_api, "_resolve_common_plugins_dir", lambda _: bundled_root)
+    monkeypatch.setattr(libraries.ptyp_reg_api, "_bundled_plugin_type_sources",
+                        lambda: {"rpp_common": sorted(bundled_library.glob("*.capnp"))})
     register_type = Mock(wraps=libraries.ptyp_reg_api.register_plugin_type_from_source)
     monkeypatch.setattr(libraries.ptyp_reg_api, "register_plugin_type_from_source", register_type)
 

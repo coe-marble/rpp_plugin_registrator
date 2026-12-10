@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from importlib.util import find_spec
 from pathlib import Path
 from rpp_common.logger import RppLogger
 import shutil
@@ -80,24 +81,37 @@ def get_rpp_paths() -> Dict[str, Path]:
     return rp.get_rpp_paths()
 
 
-def _resolve_common_plugins_dir(common_plugins_dir: Optional[Path]) -> Path:
-    if common_plugins_dir is not None:
-        resolved_path = Path(common_plugins_dir).expanduser().resolve()
-        if not resolved_path.exists() or not resolved_path.is_dir():
-            raise ValueError(
-                f"Common plugins directory does not exist or is not a directory: '{resolved_path}'"
-            )
-        return resolved_path
-
+def _resolve_common_plugins_dir() -> Path:
     # Colcon installs rpp_common and the registrator into separate prefixes.
-    bundled_plugins_dir = Path(rpp_common.__file__).resolve().parent / "common_plugin_types"
+    bundled_plugins_dir = Path(rpp_common.__file__).resolve().parent / "plugin_types"
     for schema_name in ("anot.capnp", "msgs.capnp"):
-        schema_path = bundled_plugins_dir / "rpp_common" / schema_name
+        schema_path = bundled_plugins_dir / schema_name
         if not schema_path.is_file():
             raise ValueError(
                 f"The installed rpp_common package is missing its bundled schema: '{schema_path}'"
             )
     return bundled_plugins_dir
+
+
+def _bundled_plugin_type_sources(common_plugins_dir: Optional[Path] = None) -> dict[str, list[Path]]:
+    if common_plugins_dir is not None:
+        directory = Path(common_plugins_dir).expanduser().resolve()
+        if not directory.is_dir():
+            raise ValueError(f"Common plugins directory does not exist or is not a directory: '{directory}'")
+        sources = {}
+        for source in sorted(directory.rglob("*.capnp")):
+            sources.setdefault(source.parent.name, []).append(source)
+        return sources
+
+    sources = {"rpp_common": sorted(_resolve_common_plugins_dir().glob("*.capnp"))}
+    testing = find_spec("rpp_testing")
+    if testing is not None and testing.submodule_search_locations:
+        for package in testing.submodule_search_locations:
+            schemas = sorted((Path(package) / "plugin_types").glob("*.capnp"))
+            if schemas:
+                sources["rpp_testing"] = schemas
+                break
+    return sources
 
 
 def _ensure_default_library(paths: Dict[str, Path], library_name: str) -> Path:
@@ -149,9 +163,6 @@ def _initialize_common_plugins(paths: Dict[str, Path],
         common_plugins_dir: Optional[Path],
         init_anot_only: bool,
         override: bool) -> tuple[list[dict[str, Any]], list[str]]:
-    resolved_common_plugins_dir = _resolve_common_plugins_dir(common_plugins_dir)
-
-
     priority_files = ["anot.capnp", "msgs.capnp"]
     def sort_key(file_path: Path) -> int:
         if file_path.name in priority_files:
@@ -165,9 +176,14 @@ def _initialize_common_plugins(paths: Dict[str, Path],
 
     source_files = []
     sources_by_library = {}
-    for source_file in sorted(resolved_common_plugins_dir.glob("**/*.capnp"), key=sort_key):
-        source_files.append(source_file)
-        sources_by_library.setdefault(source_file.parent.name, []).append(source_file)
+    bundled_sources = (
+        (library_name, source_file)
+        for library_name, sources in _bundled_plugin_type_sources(common_plugins_dir).items()
+        for source_file in sources
+    )
+    for library_name, source_file in sorted(bundled_sources, key=lambda source: sort_key(source[1])):
+        source_files.append((library_name, source_file))
+        sources_by_library.setdefault(library_name, []).append(source_file)
         if init_anot_only and source_file.name == "anot.capnp":
             break
 
@@ -179,11 +195,10 @@ def _initialize_common_plugins(paths: Dict[str, Path],
             copied_sources[(library_name, source_file.name)] = source_file
 
     initialized_plugin_types = []
-    for source_file in source_files:
-        default_library_name = Path(source_file).parent.name
-        local_source = copied_sources[(default_library_name, source_file.name)]
+    for library_name, source_file in source_files:
+        local_source = copied_sources[(library_name, source_file.name)]
         types = register_plugin_type_from_source(local_source,
-                default_library_name, whitelist_plugins=whitelist_plugin_types,
+                library_name, whitelist_plugins=whitelist_plugin_types,
                 override=override)
         initialized_plugin_types.extend(types)
     return initialized_plugin_types, list(sources_by_library)
@@ -197,10 +212,10 @@ def scaffold_and_generate_from_description(description: PluginTypeInfo, only_stu
         raise ValueError(
             "Description must include 'ClassName', and 'Library' fields."
         )
-    scaffold_plugin(description, rp.get_app_interfaces_path(),
-            SCAFFOLD_LANGUAGES, only_stubs=only_stubs)
+    languages = SCAFFOLD_LANGUAGES
+    scaffold_plugin(description, rp.get_app_interfaces_path(), languages, only_stubs=only_stubs)
     if not only_stubs:
-        generate_plugin_type_interface(description, SCAFFOLD_LANGUAGES, compile_cpp=compile_cpp)
+        generate_plugin_type_interface(description, languages, compile_cpp=compile_cpp)
 
 def ensure_rpp_layout(
         common_plugins_dir: Optional[Path] = None,

@@ -6,6 +6,7 @@ import capnp
 import pytest
 
 from rpp_plugin_registrator.plugin_descriptors import capnp as descriptor
+from rpp_plugin_registrator.plugin_descriptors.core import interface_library
 from rpp_plugin_registrator.plugin_scaffold.python_scaffold import (
     create_method_prototype_string, parse_field_type,
 )
@@ -33,6 +34,13 @@ interface Service {
   call @0 (point :Imported.Point, points :List(List(Imported.Point)),
            numbers :List(Float64)) -> (point :Imported.Point);
 }
+interface Reader {
+  get @0 () -> (value :UInt32);
+}
+interface ReaderConsumer {
+  bind @0 (reader :Reader);
+  returnSelf @1 () -> (result :ReaderConsumer);
+}
 interface Generic(State) {
   step @0 (state :State) -> (state :State);
 }
@@ -45,6 +53,60 @@ interface ConcreteNestedList extends(Generic(List(List(Imported.Point)))) {}
     monkeypatch.setattr(descriptor, "load_capnp_schema_from_file",
                         lambda *args, **kwargs: (parser, loaded))
     return source, parser, loaded
+
+
+def test_direct_interface_argument_has_schema_identity(schema):
+    source, _, loaded = schema
+    result = descriptor.parse_capnp_plugin(source, None, relative_to_source=False)
+
+    assert result.is_valid, result.message
+    reader = result.data.interfaces["ReaderConsumer"].methods[0].params[0].type
+    assert reader.kind == "interface"
+    assert reader.name == "Reader"
+    assert reader.capnp_schema_id == loaded.Reader.schema.node.id
+    assert reader.capnp_type_display_name.endswith("consumer.capnp:Reader")
+
+
+def test_self_typed_return_keeps_the_interface_schema_identity(schema):
+    source, _, loaded = schema
+    result = descriptor.parse_capnp_plugin(source, None, relative_to_source=False)
+
+    assert result.is_valid, result.message
+    consumer = result.data.interfaces["ReaderConsumer"]
+    method = next(method for method in consumer.methods if method.name == "returnSelf")
+    returned = method.results[0].type
+    assert returned.kind == "interface"
+    assert returned.name == "ReaderConsumer"
+    assert returned.capnp_schema_id == consumer.schema_id == loaded.ReaderConsumer.schema.node.id
+
+
+def test_imported_interface_preserves_its_library_for_arguments_and_results(tmp_path, monkeypatch):
+    imported = tmp_path / "providers" / "nested" / "source.capnp"
+    imported.parent.mkdir(parents=True)
+    imported.write_text("@0xe2f9bd2dbb2c7431; interface Reader {}", encoding="utf-8")
+    source = tmp_path / "consumer" / "nested" / "consumer.capnp"
+    source.parent.mkdir(parents=True)
+    source.write_text('''@0xc835a539c12d681f;
+using Provider = import "../../providers/nested/source.capnp";
+interface Consumer {
+  forward @0 (reader :Provider.Reader) -> (result :Provider.Reader);
+}
+''', encoding="utf-8")
+    parser = capnp.SchemaParser()
+    loaded = parser.load(str(source))
+    monkeypatch.setattr(descriptor, "get_app_capnp_interfaces_path", lambda: tmp_path)
+    monkeypatch.setattr(descriptor, "load_capnp_schema_from_file",
+                        lambda *args, **kwargs: (parser, loaded))
+
+    parsed = descriptor.parse_capnp_plugin(source, None, relative_to_source=False)
+
+    assert parsed.is_valid, parsed.message
+    method = parsed.data.interfaces["Consumer"].methods[0]
+    reader = method.params[0].type
+    assert reader == method.results[0].type
+    assert reader.capnp_type_display_name == "providers/nested/source.capnp:Reader"
+    assert interface_library(reader.as_dict(), "consumer") == "providers"
+    assert parsed.data.dependencies == [("providers", "nested/source.capnp")]
 
 
 def test_imported_struct_fields_and_lists_resolve_without_python_modules(schema):

@@ -5,8 +5,9 @@ from pathlib import Path
 from typing import Any, Dict
 
 from rpp_plugin_registrator.plugin_descriptors.core import (
-    FieldInfo, MethodInfo, PluginTypeInfo, TypeInfo
+    FieldInfo, MethodInfo, PluginTypeInfo, TypeInfo, describe_capability_interface, interface_library,
 )
+from rpp_plugin_registrator.schema_paths import schema_relative_path
 
 
 _PRIMITIVE_TYPE_MAP = {
@@ -83,6 +84,8 @@ def parse_field_type(field_type: Dict[str, Any] | TypeInfo,
             field_type.get("ElementType", {}), library_name, imports,
             import_as_private=import_as_private)
         return f"List[{element_type}]"
+    elif kind == "interface":
+        return f"{field_type['Name']} | None"
 
 
 def generate_structs(description: PluginTypeInfo, output_path: Path) -> None:
@@ -232,9 +235,45 @@ def create_adapter_server_methods_string_with_type_alisases_and_imports(
     type_aliases = []
     methods_str = ""
     methods = description.get_interface().methods if description.get_interface() else []
+    library = description.info["Library"]
     for method in methods:
         prototype, params_call_backend = create_method_prototype_string(method,
             description.info["Library"], type_aliases, imports)
+        capability_inputs = []
+        for field in method.params:
+            if field.type.kind != "interface":
+                continue
+            owner = interface_library(field.type.as_dict(), library)
+            capability_inputs.append(
+                f"{field.name} = self._import_input_capability({field.name}, {owner!r}, "
+                f"{field.type.name!r}) if kwargs['_context'].params._has({field.name!r}) else None"
+            )
+        input_setup = "\n        ".join(capability_inputs)
+        arguments = f", {params_call_backend}" if params_call_backend else ""
+        invocation = (
+            "if self._exported_reference:\n"
+            f"            result = await self._invoke_capability_backend({method.name!r}{arguments})\n"
+            "        else:\n"
+            f"            result = await invoke_capability_provider("
+            f"self._backend, {method.name!r}, False{arguments})"
+        )
+        if description.has_interface_inputs():
+            invocation = f"result = await self._invoke_capability_backend({method.name!r}{arguments})"
+        result_return = "return result"
+        if any(field.type.kind == "interface" for field in method.results):
+            assignments = ['reply = kwargs["_context"].results']
+            for index, field in enumerate(method.results):
+                value = "result" if len(method.results) == 1 else f"result[{index}]"
+                if field.type.kind == "interface":
+                    owner = interface_library(field.type.as_dict(), library)
+                    assignments.extend((
+                        f"if {value} is not None:",
+                        f"    reply.{field.name} = export_capability("
+                        f"{value}, {owner!r}, {field.type.name!r}, self._logger)",
+                    ))
+                else:
+                    assignments.append(f"reply.{field.name} = {value}")
+            result_return = "\n        ".join(assignments)
         methods_str += f'''
     async {prototype}:
         if self._backend is None:
@@ -242,13 +281,14 @@ def create_adapter_server_methods_string_with_type_alisases_and_imports(
         self._logger.debug(
             f"Received request: component={{self._adapter_server_info.name!r}}, "
             f"method='{method.name}'.")
-        result = self._backend.{method.name}({params_call_backend})
+        {input_setup}
+        {invocation}
         if inspect.isawaitable(result):
             result = await result
         self._logger.debug(
             f"Backend completed: component={{self._adapter_server_info.name!r}}, "
             f"method='{method.name}'.")
-        return result
+        {result_return}
 '''
 
     return methods_str, type_aliases, imports
@@ -259,6 +299,7 @@ def create_adapter_client_methods_string_with_type_alisases_and_imports(
     type_aliases = []
     methods_str = ""
     methods = description.get_interface().methods if description.get_interface() else []
+    library = description.info["Library"]
     for method in methods:
         prototype, params_call = create_method_prototype_string(method,
             description.info["Library"], type_aliases, imports)
@@ -269,14 +310,37 @@ def create_adapter_client_methods_string_with_type_alisases_and_imports(
             f"def {method.name}", f"def {method.name}_async", 1)
         on_executor_prototype = async_prototype.replace(
             f"def {method.name}", f"def _{method.name}_on_executor__", 1)
-        if not method.results:
+        result_values = [
+            f"self._import_returned_capability(response.{field.name}, "
+            f"{interface_library(field.type.as_dict(), library)!r}, {field.type.name!r})"
+            f" if response._has({field.name!r}) else None"
+            if field.type.kind == "interface" else f"response.{field.name}"
+            for field in method.results
+        ]
+        if not result_values:
             result_return = "return None"
-        elif len(method.results) == 1:
-            result_return = f"return response.{method.results[0].name}"
+        elif len(result_values) == 1:
+            result_return = f"return {result_values[0]}"
         else:
-            result_fields = ", ".join(
-                f"response.{result.name}" for result in method.results)
-            result_return = f"return ({result_fields})"
+            result_return = f"return ({', '.join(result_values)})"
+        if any(field.type.kind == "interface" for field in method.params):
+            wire_arguments = [
+                f"{field.name!r}: _to_capnp_value({field.name})"
+                for field in method.params if field.type.kind != "interface"
+            ]
+            wire_setup = ["wire_arguments = {" + ", ".join(wire_arguments) + "}"]
+            for field in method.params:
+                if field.type.kind == "interface":
+                    owner = interface_library(field.type.as_dict(), library)
+                    wire_setup.extend((
+                        f"if {field.name} is not None:",
+                        f"    wire_arguments[{field.name!r}] = export_capability("
+                        f"{field.name}, {owner!r}, {field.type.name!r}, self._logger)",
+                    ))
+            parameter_setup = "\n        ".join(wire_setup)
+            params_call_backend = "**wire_arguments"
+        else:
+            parameter_setup = ""
         methods_str += f'''
     {prototype}:
         if self._component_call_executor is None:
@@ -291,7 +355,11 @@ def create_adapter_client_methods_string_with_type_alisases_and_imports(
         if self._component_call_executor is None:
             if self._caller_loop is not None:
                 if asyncio.get_running_loop() is not self._caller_loop:
-                    raise RuntimeError("Use the asyncio loop that owns this component client.")
+                    if self._returned_capability is None:
+                        raise RuntimeError("Use the asyncio loop that owns this component client.")
+                    return await asyncio.wrap_future(
+                        CallbackExecutor(self._caller_loop).submit(
+                            self._{method.name}_on_executor__({params_call})))
                 return await self._{method.name}_on_executor__({params_call})
             raise RuntimeError(
                 "Client is not connected. Call connect_adapter_client__() first.")
@@ -300,12 +368,14 @@ def create_adapter_client_methods_string_with_type_alisases_and_imports(
                 self._{method.name}_on_executor__({params_call})))
 
     async {on_executor_prototype}:
-        if self._client is None:
+        client = self._wire_client()
+        if client is None:
             raise RuntimeError("Client is not configured. Please call configure_adapter_client__() first.")
         self._logger.debug(
             f"Calling component: component={{self._adapter_client_info.name!r}}, "
             f"method='{method.name}'.")
-        response = await self._client.{method.name}({params_call_backend})
+        {parameter_setup}
+        response = await client.{method.name}({params_call_backend})
         self._logger.debug(
             f"Component call completed: component={{self._adapter_client_info.name!r}}, "
             f"method='{method.name}'.")
@@ -374,16 +444,21 @@ def generate_plugin_adapter_client(
         activation_argument = f", state: {state_name} | None = None"
     lifecycle_codec = generate_python_lifecycle_state_codec(description)
     type_aliases_str = "\n    ".join(type_aliases) if type_aliases else ""
-    file_name = Path(f"{description.info['SourceFile']}").name
+    schema_file = (description.register_data.registry_plugin_type_file
+                   if description.register_data else description.info["SourceFile"])
+    file_name = schema_relative_path(schema_file, lib_name).as_posix()
     imports_str = "\n".join(imports)
 
     content = f'''
+from __future__ import annotations
+
 from typing import List, Dict, Any, Tuple
 import capnp
 import rpp_py.capnp_schema as capnp_schema
 from rpp_py.rpp_runtime_client_context import RppRuntimeClientContext
 from rpp_py.component_call_executor import ComponentCallExecutor
 from rpp_py.adapter_info import AdapterClientParams, AdapterClientInfo
+from rpp_py.interface_capability import CallbackExecutor, export_capability, import_capability
 from rpp_py.logger import RppLogger
 from rpp_plugin_types.{lib_name}.{class_name} import {class_name}
 from rpp_py.plugin_runtime import RuntimeConstants
@@ -427,6 +502,7 @@ class {class_name}_AdapterClient({class_name}):
         self._runtime_client_context = None
         self._owns_runtime_client_context = False
         self._caller_loop = None
+        self._returned_capability = None
 
     def configure_adapter_client__(self, adapter_client_params: AdapterClientParams):
         self._adapter_client_params = adapter_client_params
@@ -547,6 +623,9 @@ class {class_name}_AdapterClient({class_name}):
                 owned_executor.stop()
 
     async def _disconnect_adapter_client_on_executor__(self):
+        if self._returned_capability is not None:
+            self._returned_capability.close()
+            self._returned_capability = None
         self._adapter_client_params = None
         self._client = None
         self._runtime = None
@@ -561,6 +640,32 @@ class {class_name}_AdapterClient({class_name}):
 
 
     {lifecycle_codec}
+
+    def _wire_client(self):
+        if self._returned_capability is not None:
+            return self._returned_capability.get()
+        return self._client
+
+    def _attach_wire_capability(self, lease, executor, loop):
+        self._returned_capability = lease
+        self._component_call_executor = executor
+        self._caller_loop = loop
+
+    def _borrow_wire_capability(self):
+        if self._returned_capability is not None:
+            return self._returned_capability.borrow()
+        if (self._runtime_client_context is not None
+                and asyncio.get_running_loop() is self._runtime_client_context._loop):
+            return self._client
+        return None
+
+    def _import_returned_capability(self, wire_client, library, interface):
+        if self._returned_capability is not None:
+            lease = self._returned_capability.retain_related(wire_client)
+        else:
+            lease = self._runtime_client_context.retain_returned_capability(wire_client)
+        return import_capability(lease, library, interface, logger=self._logger,
+                                 executor=self._component_call_executor, loop=self._caller_loop)
 
     {methods_str}
 '''
@@ -583,10 +688,26 @@ def generate_plugin_adapter_server(description: PluginTypeInfo, scaffolded_file_
         parse_field_type(description.info["LifecycleState"], lib_name, imports)
     lifecycle_codec = generate_python_lifecycle_state_codec(description)
     type_aliases_str = "\n    ".join(type_aliases) if type_aliases else ""
-    file_name = Path(f"{description.info['SourceFile']}").name
+    schema_file = (description.register_data.registry_plugin_type_file
+                   if description.register_data else description.info["SourceFile"])
+    file_name = schema_relative_path(schema_file, lib_name).as_posix()
     imports_str = "\n".join(imports)
+    capability_init = ""
+    capability_methods = ""
+    capability_stop = ""
+    if description.has_interface_inputs():
+        capability_init = "        self._capability_inputs = CapabilityScope()"
+        capability_stop = "        self._capability_inputs.clear()"
+        capability_methods = """
+    def _import_input_capability(self, wire, library, interface):
+        executor = CallbackExecutor(asyncio.get_running_loop())
+        return import_capability(self._capability_inputs.retain(wire), library, interface,
+                                 logger=self._logger, executor=executor)
+
+"""
 
     content = f'''
+from __future__ import annotations
 
 from typing import List, Dict, Any, Tuple
 {imports_str}
@@ -597,6 +718,10 @@ import inspect
 from rpp_py.capnp_runtime import CapnpRuntime
 from rpp_py.context import ComponentContext
 from rpp_py.adapter_info import AdapterServerParams, AdapterServerInfo
+from rpp_py.interface_capability import (
+    CallbackExecutor, export_capability, import_capability, invoke_capability_provider,
+)
+from rpp_py.rpp_runtime_client_context import CapabilityScope
 from rpp_py.logger import RppLogger
 from rpp_py.lifecycle import CallbackResult
 from rpp_plugin_types.{lib_name}.{class_name} import {class_name}
@@ -616,6 +741,9 @@ class {class_name}_AdapterServer(capnp_schema.get_server_class("{plugin_type_nam
         self._adapter_server_info = AdapterServerInfo()
         self._adapter_server_info.plugin_type = "{plugin_type_name}"
         self._adapter_server_info.created_at = ""
+        self._exported_reference = False
+        self._capability_calls = asyncio.Lock()
+{capability_init}
 
     def configure_adapter_server__(self, adapter_server_params: AdapterServerParams):
         self._adapter_server_params = adapter_server_params
@@ -630,8 +758,13 @@ class {class_name}_AdapterServer(capnp_schema.get_server_class("{plugin_type_nam
         if self._logger is None:
             self._logger = RppLogger(self._adapter_server_info.name)
 
-    def create_capability_adapter_server__(self):
+    def create_capability_adapter_server__(self, *, exported_reference=False):
+        self._exported_reference = exported_reference
         return self
+
+    async def _invoke_capability_backend(self, method, /, **kwargs):
+        async with self._capability_calls:
+            return await invoke_capability_provider(self._backend, method, True, **kwargs)
 
     async def handle_connection_adapter_server__(self, stream):
         self._rpc_server = capnp.TwoPartyServer(stream, bootstrap=self)
@@ -649,6 +782,7 @@ class {class_name}_AdapterServer(capnp_schema.get_server_class("{plugin_type_nam
 
 
     async def stop_adapter_server__(self):
+{capability_stop}
         if self._asyncio_server:
             self._asyncio_server.close()
             await self._asyncio_server.wait_closed()
@@ -661,6 +795,8 @@ class {class_name}_AdapterServer(capnp_schema.get_server_class("{plugin_type_nam
         return self._adapter_server_info
 
     {lifecycle_codec}
+
+{capability_methods}
 
     {methods_str}
 '''
@@ -694,6 +830,8 @@ def generate_plugin_class(description: PluginTypeInfo, output_path: Path) -> Non
     type_aliases_str = "\n    ".join(type_aliases) if type_aliases else ""
     imports_str = "\n".join(imports)
     content = f'''
+from __future__ import annotations
+
 from typing import List, Dict, Any, Tuple
 from rpp_py.plugin import Plugin
 from rpp_py.context import ComponentContext
@@ -730,7 +868,14 @@ def scaffold_python_from_capnp(description: PluginTypeInfo,
     generate_structs(description, output_path)
 
     if only_stubs:
-        # If only stubs are requested, we can skip generating the full plugin class.
+        for interface in description.parse_data.interfaces.values():
+            # A capability type may be imported by another schema even when
+            # this file does not register it as a plugin.
+            capability = describe_capability_interface(description, interface)
+            file_path, class_name = generate_plugin_class(capability, output_path)
+            generate_plugin_adapter_server(capability, file_path)
+            generate_plugin_adapter_client(capability, file_path)
+            update_init_file(file_path.parent, class_name)
         return
 
     file_path, class_name = generate_plugin_class(description, output_path)

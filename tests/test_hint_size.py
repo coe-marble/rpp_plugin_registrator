@@ -16,7 +16,7 @@ def describe(tmp_path):
     annotations = tmp_path / "rpp_common/anot.capnp"
     annotations.parent.mkdir()
     shutil.copyfile(Path(rpp_common.__file__).parent /
-                    "common_plugin_types/rpp_common/anot.capnp", annotations)
+                    "plugin_types/anot.capnp", annotations)
 
     def parse(fields):
         source = tmp_path / "hints.capnp"

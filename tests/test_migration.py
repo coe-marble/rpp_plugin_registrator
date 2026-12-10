@@ -21,7 +21,8 @@ def registry(tmp_path, monkeypatch):
     native = tmp_path / "native" / "rpp_common"
     native.mkdir(parents=True)
     (native / "anot.capnp").write_text("# Native schema\n", encoding="utf-8")
-    monkeypatch.setattr(migration.types, "_resolve_common_plugins_dir", lambda _: native.parent)
+    monkeypatch.setattr(migration.types, "_bundled_plugin_type_sources",
+                        lambda: {"rpp_common": [native / "anot.capnp"]})
     manager = LibraryManager(rpp_home=home, skip_layout_check=True)
     yield manager
     rp.reset_module()

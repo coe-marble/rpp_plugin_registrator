@@ -532,10 +532,10 @@ class LibraryManager:
         bootstrap_library_path = rp.get_app_libraries_path() / lib_name
         if not type_entries and source_root == bootstrap_library_path.resolve():
             # Upgrade older bootstrap libraries to local schema copies once.
-            bundled_library_path = ptyp_reg_api._resolve_common_plugins_dir(None) / lib_name
-            if bundled_library_path.is_dir():
+            bundled_sources = ptyp_reg_api._bundled_plugin_type_sources().get(lib_name, [])
+            if bundled_sources:
                 ptyp_reg_api.copy_bundled_plugin_types(
-                    source_root, sorted(bundled_library_path.glob("*.capnp")))
+                    source_root, bundled_sources)
                 plugins = load_json5(Path(self._plugins_path(path)))
                 type_entries = plugins.get(LIBRARY_PLUGIN_TYPES_KEY, [])
         type_sources = list(self._iter_registration_files(path,

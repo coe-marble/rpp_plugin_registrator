@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import dataclass, replace
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional
 
 from rpp_common.parameter_description import ParameterDescription
@@ -16,6 +16,7 @@ class TypeInfo:
     kind: str
     element_type: Optional[TypeInfo] = None
     capnp_type_display_name: Optional[str] = None
+    capnp_schema_id: Optional[int] = None
 
 
     def as_dict(self) -> Dict[str, Any]:
@@ -27,7 +28,15 @@ class TypeInfo:
             result["ElementType"] = self.element_type.as_dict()
         if self.capnp_type_display_name is not None:
             result["CapnpTypeDisplayName"] = self.capnp_type_display_name
+        if self.capnp_schema_id is not None:
+            result["CapnpSchemaId"] = self.capnp_schema_id
         return result
+
+
+def interface_library(field_type: dict, library: str | None) -> str | None:
+    source = field_type.get("CapnpTypeDisplayName", "").split(":", 1)[0]
+    parts = [part for part in PurePosixPath(source).parts if part not in ("/", "..")]
+    return parts[0] if len(parts) > 1 else library
 
 @dataclass(frozen=True)
 class MethodInfo:
@@ -65,6 +74,7 @@ class InterfaceInfo:
     methods: List[MethodInfo]
     lifecycle_state: Optional[TypeInfo] = None
     lifecycle_state_schema_id: Optional[int] = None
+    schema_id: Optional[int] = None
 
 @dataclass(frozen=True)
 class StructInfo:
@@ -211,6 +221,20 @@ class PluginTypeInfo:
     register_data: PluginTypeRegisterData | None = None
     build_type: str | None = None
 
+    def has_interface_inputs(self) -> bool:
+        return any(
+            param["Type"]["Kind"] == "interface"
+            for method in self.info.get("Methods", ())
+            for param in method["Params"]
+        )
+
+    def has_interface_results(self) -> bool:
+        return any(
+            result["Type"]["Kind"] == "interface"
+            for method in self.info.get("Methods", ())
+            for result in method["Results"]
+        )
+
     def get_interface(self) -> Optional[InterfaceInfo]:
         if self.parse_data and self.parse_data.interfaces:
             # interface inside capnp does not have a library name
@@ -218,6 +242,23 @@ class PluginTypeInfo:
             if interface_name:
                 return self.parse_data.interfaces.get(interface_name)
         return None
+
+
+def describe_capability_interface(description: PluginTypeInfo, interface: InterfaceInfo) -> PluginTypeInfo:
+    """Describe a named wire interface without registering it as a plugin."""
+    info = {
+        "Library": description.info["Library"],
+        "SourceFile": description.info["SourceFile"],
+        "ClassName": interface.name,
+        "PluginTypeName": f"{description.info['Library']}::{interface.name}",
+        "Methods": [method.as_dict() for method in interface.methods],
+    }
+    if interface.lifecycle_state is not None:
+        info["LifecycleState"] = {
+            **interface.lifecycle_state.as_dict(),
+            "SchemaId": hex(interface.lifecycle_state_schema_id),
+        }
+    return replace(description, info=info)
 
 @dataclass
 class PluginInfo:

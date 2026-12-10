@@ -64,14 +64,12 @@ def plan_registry_migration(manager) -> MigrationPlan:
     """Read dependencies and reject missing libraries or cycles before writing."""
     if not (rp.RPP_HOME / rp.INITIALIZED_MARKER_FILENAME).is_file():
         raise ValueError("Registry is not initialized; run 'rpp init-home' first")
-    common_dir = types._resolve_common_plugins_dir(None)
-    native_sources = {}
+    native_sources = types._bundled_plugin_type_sources()
     priority = {"anot.capnp": 0, "msgs.capnp": 1}
-    for source in sorted(common_dir.glob("**/*.capnp"), key=lambda path: (
-            priority.get(path.name, 2), str(path))):
-        native_sources.setdefault(source.parent.name, []).append(source)
     if not native_sources:
-        raise ValueError(f"No bundled native schemas found in {common_dir}")
+        raise ValueError("No bundled native schemas found")
+    for sources in native_sources.values():
+        sources.sort(key=lambda path: (priority.get(path.name, 2), str(path)))
 
     libraries = {entry["Name"] for entry in manager.list_plugin_libraries()}
     for link in rp.get_app_libraries_path().glob("*.json"):

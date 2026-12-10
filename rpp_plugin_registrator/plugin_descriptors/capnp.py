@@ -77,6 +77,8 @@ def _type_needs_resolved_schema(plugin_type: Dict[str, Any]) -> bool:
     """Whether raw Cap'n Proto metadata lacks the concrete field type."""
     if "struct" in plugin_type and plugin_type["struct"] is not None:
         return True
+    if "interface" in plugin_type and plugin_type["interface"] is not None:
+        return True
     if "anyPointer" in plugin_type and plugin_type["anyPointer"] is not None:
         return True
     if "list" in plugin_type and plugin_type["list"] is not None:
@@ -139,6 +141,28 @@ def parse_capnp_plugin_type_from_type_dict(
     # to a concrete struct. The field schema carries that resolved binding.
     # For Controller(State) specialized with Msgs.Odometry2D, classify State
     # using this schema; AnyPointer is not a primitive Python/C++ field type.
+    if "interface" in plugin_type or (schema is not None and schema.node.which() == "interface"):
+        if schema is None:
+            type_id = plugin_type["interface"]["typeId"]
+            schema = getattr(parser.modules_by_id.get(type_id), "schema", None)
+            if schema is None:
+                raise ValueError(f"Cannot resolve Cap'n Proto interface type ID {type_id:#x}")
+        source, name = schema.node.displayName.split(":", 1)
+        # Relative imports can acquire a registry-absolute display name in
+        # pycapnp. Keep the library and schema path used by generated bindings.
+        registry_root = get_app_capnp_interfaces_path().absolute().as_posix().strip("/")
+        source = source.lstrip("/")
+        if source.startswith(f"{registry_root}/"):
+            source = source[len(registry_root) + 1:]
+        dependency = parse_dependency(source)
+        if dependency and dependency not in dependencies:
+            dependencies.append(dependency)
+        return TypeInfo(
+            name=name,
+            kind="interface",
+            capnp_type_display_name=f"{source}:{name}",
+            capnp_schema_id=schema.node.id,
+        )
     is_struct = (schema is not None and hasattr(schema, "fields_list")) or (
         "struct" in plugin_type and plugin_type["struct"] is not None)
     if is_struct:
@@ -241,7 +265,8 @@ def build_interface_description(server_instance,
 
     return InterfaceInfo(
         name=class_name,
-        methods=methods_info
+        methods=methods_info,
+        schema_id=interface_node.id,
     )
 
 def _load_capnp_schema(path: Path, use_global_parser: bool):

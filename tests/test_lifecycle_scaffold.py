@@ -16,7 +16,8 @@ from rpp_plugin_registrator.plugin_descriptors.core import PluginTypeInfo
 from rpp_plugin_registrator.payload_builders import build_plugin_type_info_payload
 from rpp_plugin_registrator.plugin_scaffold.cpp_scaffold import generate_plugin_type_hpp
 from rpp_plugin_registrator.plugin_scaffold.python_scaffold import (
-    generate_plugin_adapter_client, generate_plugin_class, generate_structs,
+    generate_plugin_adapter_client, generate_plugin_adapter_server, generate_plugin_class,
+    generate_structs,
 )
 
 
@@ -26,12 +27,12 @@ def schema(tmp_path, monkeypatch):
     annotations = root / "rpp_common" / "anot.capnp"
     annotations.parent.mkdir(parents=True)
     common = Path(rpp_common.__file__).parent
-    shutil.copyfile(common / "common_plugin_types/rpp_common/anot.capnp", annotations)
+    shutil.copyfile(common / "plugin_types/anot.capnp", annotations)
     (annotations.parent / "foreign.capnp").write_text(
         "@0xb9930f627dccb8de; struct ForeignState { value @0 :Float64; }")
     monkeypatch.setattr(descriptor, "get_app_capnp_interfaces_path", lambda: root)
 
-    def parse(binding=None, *, minimal=False):
+    def parse(binding=None, *, minimal=False, interface_result=False):
         annotation = "" if binding is None else f'$Anot.lifecycleState("{binding}")'
         extras = "" if minimal else '''
 using Imported = import "rpp_common/foreign.capnp".ForeignState;
@@ -39,11 +40,12 @@ struct Generic(T) { value @0 :T; }
 interface Other {}
 '''
         source = tmp_path / "localizer.capnp"
+        methods = "returnSelf @0 () -> (result :Localizer);" if interface_result else ""
         source.write_text(f'''@0xd7f3d1e3ffb2d307;
 using Anot = import "rpp_common/anot.capnp";
 struct Estimate {{ position @0 :List(Float64); }}
 {extras}
-interface Localizer $Anot.plugin("Localizer") {annotation} {{}}
+interface Localizer $Anot.plugin("Localizer") {annotation} {{ {methods} }}
 ''')
         return descriptor.parse_capnp_plugin(source, None, relative_to_source=False)
 
@@ -64,6 +66,18 @@ def test_absent_binding_is_stateless(schema):
     assert desc.get_interface().lifecycle_state is None
     assert desc.info.get("LifecycleState") is None
 
+
+def test_generated_python_adapters_import_and_export_the_same_plugin_type(schema, tmp_path):
+    desc = description(schema(interface_result=True))
+    desc.info["PluginTypeName"] = "lifecycle_fixture::Localizer"
+    plugin, _ = generate_plugin_class(desc, tmp_path)
+    client = generate_plugin_adapter_client(desc, plugin)
+    server = generate_plugin_adapter_server(desc, plugin)
+
+    assert "def returnSelf(self, **kwargs)-> Localizer | None" in plugin.read_text()
+    assert "self._import_returned_capability(response.result, 'lifecycle_fixture', 'Localizer')" in client.read_text()
+    assert 'reply = kwargs["_context"].results' in server.read_text()
+    assert "reply.result = export_capability(result, 'lifecycle_fixture', 'Localizer'" in server.read_text()
 
 def test_binding_records_struct_and_stable_schema_identity(schema):
     first = description(schema("Estimate"))
@@ -236,7 +250,7 @@ def test_real_cpp_adapters_compile_and_reject_unsupported_lifecycle(
     annotations = capnp_root / "rpp_common/anot.capnp"
     annotations.parent.mkdir(parents=True)
     shutil.copyfile(Path(rpp_common.__file__).parent /
-                    "common_plugin_types/rpp_common/anot.capnp", annotations)
+                    "plugin_types/anot.capnp", annotations)
     registered = register_capnp_plugin_type(desc)
     assert registered.success, registered.message
     desc.register_data = registered.register_data

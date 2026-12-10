@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 import pytest
 
@@ -13,6 +14,34 @@ from rpp_plugin_registrator.library_registration_status import compute_library_r
 from rpp_plugin_registrator.plugin_registrator import cpp as cpp_registrator
 import rpp_plugin_registrator.plugin_type_registrator as registry_api
 from rpp_plugin_registrator import registry_config as rp
+
+
+def test_testing_schema_bootstrap_uses_the_installed_package(tmp_path, monkeypatch):
+    common = tmp_path / "common" / "plugin_types"
+    common.mkdir(parents=True)
+    common_schema = common / "anot.capnp"
+    common_schema.touch()
+    testing_package = tmp_path / "testing"
+    testing_schemas = testing_package / "plugin_types"
+    testing_schemas.mkdir(parents=True)
+    testing_schema = testing_schemas / "test_plugin_types.capnp"
+    testing_schema.touch()
+    monkeypatch.setattr(registry_api, "_resolve_common_plugins_dir", lambda: common)
+    monkeypatch.setattr(registry_api, "find_spec", lambda _: SimpleNamespace(
+        submodule_search_locations=[str(testing_package)]))
+
+    assert registry_api._bundled_plugin_type_sources() == {
+        "rpp_common": [common_schema], "rpp_testing": [testing_schema],
+    }
+
+    custom = tmp_path / "custom_library"
+    custom.mkdir()
+    custom_schema = custom / "test.capnp"
+    custom_schema.touch()
+    assert registry_api._bundled_plugin_type_sources(custom) == {"custom_library": [custom_schema]}
+
+    monkeypatch.setattr(registry_api, "find_spec", lambda _: None)
+    assert registry_api._bundled_plugin_type_sources() == {"rpp_common": [common_schema]}
 
 
 def write_config(home: Path, orig_cfg: dict):

@@ -2,6 +2,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -82,19 +83,32 @@ def get_plugin_type_shared_library_path(
     return plugin_shared_library_path.relative_to(registry_path)
 
 def get_dependency_source_files_for_compilation(plugin_type_library: str, dependencies: List[str]) -> List[str]:
-    interfaces = get_app_interfaces_path()
-    capnp_generated_dir = Path(interfaces) / "cpp" / "capnp_gen" / plugin_type_library
+    cpp_root = get_app_interfaces_path() / "cpp"
+    capnp_root = (cpp_root / "capnp_gen").resolve()
+    pending = deque(sorted((capnp_root / plugin_type_library).rglob("*.capnp.c++")))
+    pending.extend(capnp_root / library / f"{schema}.c++" for library, schema in dependencies)
+    files = {}
+    while pending:
+        source = pending.popleft().resolve()
+        if source in files or not source.is_file():
+            continue
+        files[source] = None
+        # A capability bridge can call methods declared by an imported schema.
+        # Follow its generated includes to link schemas used by those methods.
+        header = source.with_suffix(".h")
+        if not header.is_file():
+            continue
+        for include in re.findall(
+                r'^#include\s+"([^"]+\.capnp\.h)"', header.read_text(encoding="utf-8"), re.MULTILINE):
+            root = cpp_root if include.startswith("capnp_gen/") else header.parent
+            imported = (root / include).resolve()
+            if imported.is_relative_to(capnp_root):
+                pending.append(imported.with_suffix(".c++"))
 
-    files = [str(f) for f in sorted(capnp_generated_dir.rglob("*.c++")) if f.is_file()]
     # The ROS runtime library already exports the generated runtime schema.
     if not get_setting("USE_ROS2_COMPILATION"):
-        files.append(str(RPP_CPP_PATH / "src" / "plugin_runtime.capnp.c++"))
-    for dep in dependencies:
-        lib_name, file_name = dep
-        potential_file = Path(interfaces) / "cpp" / "capnp_gen" / lib_name / f"{file_name}.c++"
-        if potential_file.exists():
-            files.append(str(potential_file))
-    return list(dict.fromkeys(files))
+        files[RPP_CPP_PATH / "src" / "plugin_runtime.capnp.c++"] = None
+    return [str(source) for source in files]
 
 
 def register_cpp_plugin_type_source() -> str:

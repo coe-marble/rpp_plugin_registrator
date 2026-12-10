@@ -15,6 +15,7 @@ SOURCE_CONTENT = """#pragma once
 #include "rpp_cpp/logger.hpp"
 #include "rpp_cpp/plugin_runtime.capnp.h"
 #include "capnp_gen/${lib_name}/${generated_h}"
+$capability_includes
 
 namespace ${lib_name}::hidden{
 
@@ -25,6 +26,7 @@ class ${class_name}_Adapter_Client
 
 
 private:
+$capability_module
     std::shared_ptr<rpp::ClientAdapterParams> params_;
     std::shared_ptr<rpp::RppLogger> logger_;
     rpp::ClientAdapterInfo info_;
