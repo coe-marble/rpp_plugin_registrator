@@ -10,6 +10,10 @@ from rpp_common.parameter_description import ParameterDescription
 from ..utils import to_snake_case
 
 
+# The RPP status returned by an unimplemented optional method.
+OPTIONAL_METHOD_UNSUPPORTED_STATUS = 11
+
+
 @dataclass(frozen=True)
 class TypeInfo:
     name: str
@@ -43,15 +47,19 @@ class MethodInfo:
     name: str
     params: List[FieldInfo]
     results: List[FieldInfo]
+    optional: bool = False
 
     def as_dict(self) -> Dict[str, Any]:
         params = [param.as_dict() for param in self.params]
         results = [result.as_dict() for result in self.results]
-        return {
+        info = {
             "Name": self.name,
             "Params": params,
             "Results": results
         }
+        if self.optional:
+            info["Optional"] = True
+        return info
 
 @dataclass(frozen=True)
 class FieldInfo:

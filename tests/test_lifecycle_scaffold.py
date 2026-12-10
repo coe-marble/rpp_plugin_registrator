@@ -78,6 +78,7 @@ def test_generated_python_adapters_import_and_export_the_same_plugin_type(schema
     assert "self._import_returned_capability(response.result, 'lifecycle_fixture', 'Localizer')" in client.read_text()
     assert 'reply = kwargs["_context"].results' in server.read_text()
     assert "reply.result = export_capability(result, 'lifecycle_fixture', 'Localizer'" in server.read_text()
+    assert "wire_schema=reply.schema.fields['result'].schema" in server.read_text()
 
 def test_binding_records_struct_and_stable_schema_identity(schema):
     first = description(schema("Estimate"))

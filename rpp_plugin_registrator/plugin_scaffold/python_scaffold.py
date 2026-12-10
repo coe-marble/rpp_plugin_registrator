@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 from rpp_plugin_registrator.plugin_descriptors.core import (
+    OPTIONAL_METHOD_UNSUPPORTED_STATUS,
     FieldInfo, MethodInfo, PluginTypeInfo, TypeInfo, describe_capability_interface, interface_library,
 )
 from rpp_plugin_registrator.schema_paths import schema_relative_path
@@ -216,9 +217,13 @@ def create_plugin_methods_string_with_type_alisases_and_imports(
                 description.info["Library"], type_aliases, imports)
         async_prototype = prototype.replace(f"def {method.name}", f"async def {method.name}_async", 1)
         call_arguments = f"{params_call}, **kwargs" if params_call else "**kwargs"
+        body = (
+            f"return {OPTIONAL_METHOD_UNSUPPORTED_STATUS}" if method.optional else
+            'raise NotImplementedError("This method should be implemented in the plugin class.")'
+        )
         methods_str += f'''
     {prototype}:
-        raise NotImplementedError("This method should be implemented in the plugin class.")
+        {body}
 
     {async_prototype}:
         result = self.{method.name}({call_arguments})
@@ -269,7 +274,8 @@ def create_adapter_server_methods_string_with_type_alisases_and_imports(
                     assignments.extend((
                         f"if {value} is not None:",
                         f"    reply.{field.name} = export_capability("
-                        f"{value}, {owner!r}, {field.type.name!r}, self._logger)",
+                        f"{value}, {owner!r}, {field.type.name!r}, self._logger, "
+                        f"wire_schema=reply.schema.fields[{field.name!r}].schema)",
                     ))
                 else:
                     assignments.append(f"reply.{field.name} = {value}")
@@ -329,13 +335,16 @@ def create_adapter_client_methods_string_with_type_alisases_and_imports(
                 for field in method.params if field.type.kind != "interface"
             ]
             wire_setup = ["wire_arguments = {" + ", ".join(wire_arguments) + "}"]
+            wire_setup.append(
+                f"wire_fields = client.schema.methods_inherited[{method.name!r}].param_type.fields")
             for field in method.params:
                 if field.type.kind == "interface":
                     owner = interface_library(field.type.as_dict(), library)
                     wire_setup.extend((
                         f"if {field.name} is not None:",
                         f"    wire_arguments[{field.name!r}] = export_capability("
-                        f"{field.name}, {owner!r}, {field.type.name!r}, self._logger)",
+                        f"{field.name}, {owner!r}, {field.type.name!r}, self._logger, "
+                        f"wire_schema=wire_fields[{field.name!r}].schema)",
                     ))
             parameter_setup = "\n        ".join(wire_setup)
             params_call_backend = "**wire_arguments"

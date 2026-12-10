@@ -28,6 +28,7 @@ from .core import (
 PLUGIN_ANNOTATION_ID = "0xabcd000000000000"
 LIFECYCLE_STATE_ANNOTATION_ID = "0xabcde00000000000"
 HINT_SIZE_ANNOTATION_ID = "0xabcdef0000000000"
+OPTIONAL_METHOD_ANNOTATION_ID = 0xabcdef1000000000
 
 
 def bind_lifecycle_state(interface, node, loaded):
@@ -231,6 +232,17 @@ def build_struct_description(msg, struct_node, parser, dependencies) -> StructIn
     )
 
 
+def _method_annotations(schema):
+    # pycapnp exposes the resolved field schemas through methods_inherited
+    # and the method annotations through each declaring interface's raw node.
+    annotations = {}
+    for superclass in schema.superclasses:
+        annotations.update(_method_annotations(superclass))
+    for method in schema.node.interface.methods:
+        annotations[method.name] = {annotation.id for annotation in method.annotations}
+    return annotations
+
+
 def build_interface_description(server_instance,
         interface_node, parser, dependencies) -> InterfaceInfo:
     class_name = interface_node.displayName.split(':')[-1]
@@ -240,6 +252,7 @@ def build_interface_description(server_instance,
         **server_instance.schema.methods
     }
     methods_info = []
+    annotations = _method_annotations(server_instance.schema)
 
     for method_name, method in methods.items():
         params = []
@@ -257,10 +270,17 @@ def build_interface_description(server_instance,
                 name=result.proto.name,
                 type=result_type_info,
             ))
+        optional = OPTIONAL_METHOD_ANNOTATION_ID in annotations[method_name]
+        if optional and (
+            len(results) != 1 or results[0].name != "status"
+            or results[0].type.kind != "primitive" or results[0].type.name != "uint8"
+        ):
+            raise ValueError(f"{class_name}.{method_name}: $optional requires one UInt8 status result")
         methods_info.append(MethodInfo(
             name=method_name,
             params=params,
             results=results,
+            optional=optional,
         ))
 
     return InterfaceInfo(

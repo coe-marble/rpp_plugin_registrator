@@ -7,6 +7,7 @@ from string import Template
 from typing import Dict
 
 from rpp_plugin_registrator.plugin_descriptors.core import (
+    OPTIONAL_METHOD_UNSUPPORTED_STATUS,
     PluginTypeInfo, StructInfo, TypeInfo, describe_capability_interface, interface_library,
 )
 from rpp_plugin_registrator.schema_paths import schema_relative_path
@@ -397,7 +398,7 @@ inline std::shared_ptr<{native}> import_result_{name}(
 
 
 def create_function_prototype(method: dict, type_aliases: list = None,
-        include_types: list = None, lib_name: str = None) -> str:
+        include_types: list = None, lib_name: str = None, *, name_parameters: bool = True) -> str:
     """Create a C++ function prototype from a method dictionary."""
     # make params const reference
     param_types_and_names = []
@@ -417,7 +418,7 @@ def create_function_prototype(method: dict, type_aliases: list = None,
         elif param["Type"]["Kind"] == "primitive" and param["Type"]["Name"] == "data":
             type_name = "rpp::DataConst"
 
-        param_types_and_names.append(f"{type_name} {param['Name']}")
+        param_types_and_names.append(f"{type_name} {param['Name']}" if name_parameters else type_name)
     params = ", ".join(param_types_and_names)
 
     result_types = []
@@ -453,8 +454,14 @@ def generate_type_aliases_and_methods_for_plugin_hpp(methods: list, lib_name:str
     type_aliases = []
     include_types = []
     for method in methods:
-        prototype, _ = create_function_prototype(method, type_aliases, include_types, lib_name=lib_name)
-        method_strings.append(f"    virtual {prototype} = 0;\n")
+        optional = method.get("Optional", False)
+        prototype, _ = create_function_prototype(
+            method, type_aliases, include_types, lib_name=lib_name, name_parameters=not optional)
+        if optional:
+            method_strings.append(
+                f"    virtual {prototype} {{ return {OPTIONAL_METHOD_UNSUPPORTED_STATUS}; }}\n")
+        else:
+            method_strings.append(f"    virtual {prototype} = 0;\n")
     return "\n".join(method_strings), "\n".join(type_aliases), "\n".join(include_types)
 
 
