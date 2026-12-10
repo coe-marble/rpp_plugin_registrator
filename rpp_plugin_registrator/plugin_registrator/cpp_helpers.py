@@ -4,6 +4,7 @@ import subprocess
 import sys
 from collections import deque
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import Any, Dict, List, Optional, Tuple
 
 from rpp_plugin_registrator.registry_config import (
@@ -123,10 +124,9 @@ def dummy_cpp_plugin_source_for_debug_symbols() -> str:
 def gdb_analyze_source_template() -> str:
     return GDB_ANALYZE_SOURCE_TEMPLATE
 
-def get_tmp_dir_for_compilation(source_file: str, class_name: str) -> Path:
-    source_path = Path(source_file)
-    tmp_out_dir = source_path.parent / f"tmp_{class_name}"
-    return tmp_out_dir
+def create_tmp_dir_for_compilation(class_name: str) -> Path:
+    """Create an independent compiler scratch directory under the system temp directory."""
+    return Path(mkdtemp(prefix=f"rpp-build-{class_name}-"))
 
 
 def get_cpp_shared_libraries_path(

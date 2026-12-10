@@ -16,7 +16,6 @@ from rpp_plugin_registrator.registration_order import schema_registration_order
 from rpp_plugin_registrator.registration_progress import RegistrationProgress
 from rpp_plugin_registrator.type_registration import TypeRegistrationBatch
 from rpp_plugin_registrator.plugin_registrator.cpp import prepare_cpp_plugin
-from rpp_plugin_registrator.plugin_registrator.cpp_helpers import get_tmp_dir_for_compilation
 from rpp_common.helpers import restore_on_failure
 from rpp_common.logger import RppLogger
 import rpp_plugin_registrator.registry_config as rp
@@ -645,8 +644,8 @@ class LibraryManager:
             except BaseException as error:
                 if throw:
                     stop(index, error)
-                shutil.rmtree(get_tmp_dir_for_compilation(info.info['SourceFile'], info.info['ClassName']),
-                              ignore_errors=True)
+                if info.validation_data is not None and info.validation_data.compilation_directory is not None:
+                    shutil.rmtree(info.validation_data.compilation_directory, ignore_errors=True)
                 raise
 
         def finish(index, result=None, error=None):
@@ -852,7 +851,12 @@ class LibraryManager:
         if not plugin_file.is_relative_to(path):
             raise ValueError(f"File '{plugin_file}' is not in the library context '{path}'.")
         info = self._prepare_plugin_registration(plugin_file, lib_name, build_type=build_type)
-        return self.register_plugin(info, lib_name)
+        try:
+            return self.register_plugin(info, lib_name)
+        except BaseException:
+            if info.validation_data is not None and info.validation_data.compilation_directory is not None:
+                shutil.rmtree(info.validation_data.compilation_directory, ignore_errors=True)
+            raise
 
     def _prepare_plugin_registration(self, plugin_file, lib_name, *, build_type=None,
             declared_plugin_type=None, plugin_name=None):
@@ -1187,7 +1191,15 @@ class LibraryManager:
             elif key == 'license':
                 package["License"] = value
             elif key == 'url':
-                package["URL"] = value if isinstance(value, str) else value.get("#text", "")
+                # ROS packages can declare multiple URLs. RPP metadata has one URL.
+                package["URL"] = ""
+                urls = value if isinstance(value, list) else [value]
+                for entry in urls:
+                    if isinstance(entry, dict):
+                        entry = entry.get("#text")
+                    if isinstance(entry, str) and entry:
+                        package["URL"] = entry
+                        break
 
         def parse_dep(dep_entry):
             if isinstance(dep_entry, dict):

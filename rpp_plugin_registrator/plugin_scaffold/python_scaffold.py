@@ -104,6 +104,13 @@ def generate_structs(description: PluginTypeInfo, output_path: Path) -> None:
         imports = ["from typing import List, Dict, Any, Tuple"]
         field_lines = []
         for field in struct.fields:
+            if (field.carries_borrowed_data and field.type.kind == "primitive"
+                    and field.type.name == "data"):
+                borrowed_data_import = "from rpp_py.borrowed_data import BorrowedData"
+                if borrowed_data_import not in imports:
+                    imports.append(borrowed_data_import)
+                field_lines.append(f"{field.name}: BorrowedData = b''")
+                continue
             field_type_parsed = parse_field_type(field.type, library_name, imports)
             if field.type.kind == "struct":
                 field_lines.append(f"{field.name}: {field_type_parsed}"
@@ -237,6 +244,9 @@ def create_plugin_methods_string_with_type_alisases_and_imports(
 def create_adapter_server_methods_string_with_type_alisases_and_imports(
         description: PluginTypeInfo, imports=None) -> str:
     """Generate type aliases for the plugin adapter server class based on the description."""
+    def needs_payload_conversion(field: FieldInfo) -> bool:
+        return field.type.kind in ("struct", "list") or field.type.name == "data"
+
     type_aliases = []
     methods_str = ""
     methods = description.get_interface().methods if description.get_interface() else []
@@ -264,7 +274,11 @@ def create_adapter_server_methods_string_with_type_alisases_and_imports(
         )
         if description.has_interface_inputs():
             invocation = f"result = await self._invoke_capability_backend({method.name!r}{arguments})"
-        result_return = "return result"
+        result_return = (
+            "return capnp_schema.to_capnp_value(result)"
+            if any(needs_payload_conversion(field) for field in method.results)
+            else "return result"
+        )
         if any(field.type.kind == "interface" for field in method.results):
             assignments = ['reply = kwargs["_context"].results']
             for index, field in enumerate(method.results):
@@ -278,6 +292,8 @@ def create_adapter_server_methods_string_with_type_alisases_and_imports(
                         f"wire_schema=reply.schema.fields[{field.name!r}].schema)",
                     ))
                 else:
+                    if needs_payload_conversion(field):
+                        value = f"capnp_schema.to_capnp_value({value})"
                     assignments.append(f"reply.{field.name} = {value}")
             result_return = "\n        ".join(assignments)
         methods_str += f'''
@@ -431,7 +447,8 @@ def generate_python_lifecycle_state_codec(description: PluginTypeInfo) -> str:
         if not isinstance(state, {state_name}):
             return CallbackResult.failure("Unexpected lifecycle state type")
         wire.schemaId = int({schema_id})
-        wire.payload.as_struct(self._lifecycle_state_schema__()).from_dict(state.as_dict())
+        wire.payload.as_struct(self._lifecycle_state_schema__()).from_dict(
+            capnp_schema.to_capnp_value(state))
         return CallbackResult()'''
 
 
@@ -476,15 +493,7 @@ import asyncio
 {imports_str}
 
 def _to_capnp_value(value):
-    if hasattr(value, "as_dict"):
-        return value.as_dict()
-    if hasattr(value, "to_dict"):
-        return value.to_dict()
-    if isinstance(value, (list, tuple)):
-        return [_to_capnp_value(item) for item in value]
-    if isinstance(value, dict):
-        return {{key: _to_capnp_value(item) for key, item in value.items()}}
-    return value
+    return capnp_schema.to_capnp_value(value, convert_readers=True)
 
 class {class_name}_AdapterClient({class_name}):
     {type_aliases_str}

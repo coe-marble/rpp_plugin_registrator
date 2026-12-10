@@ -920,7 +920,8 @@ def generate_plugin_type_foreign_language_adapter_server_hpp(description: Plugin
 
 
 def make_as_struct_method_string(struct_name : str,
-        fields: list, lib_name: str, indent:str, accessor_name: str) -> str:
+        fields: list, lib_name: str, indent:str, accessor_name: str,
+        accessor_setup: str = "") -> str:
     # Match the qualified field types emitted by scaffold_structs(), including
     # wrappers used to convert imported structs and lists to their native forms.
     list_types = [field for field in fields if \
@@ -930,6 +931,8 @@ def make_as_struct_method_string(struct_name : str,
     content = f"""
 {indent}{struct_name}_Native as_struct() const {{
 """
+    if fields and accessor_setup:
+        content += f"{indent}    {accessor_setup}\n"
     for list_type in list_types:
         element_type = list_type.type.element_type
         element_reader_type = parse_type_name_from_type_info(element_type, lib_name=lib_name, fully_qualified=True)
@@ -1014,6 +1017,7 @@ def scaffold_structs(structs: Dict[str, StructInfo],
 
     for struct_name, struct in structs.items():
         allocation_content = _struct_allocation_content(struct, lib_name)
+        borrowed_fields = [field for field in struct.fields if field.carries_borrowed_data]
         struct_file_name = f"{struct_name}.hpp"
         if output_path.is_dir():
             file_path = output_path / "cpp" / "rpp_schema" / lib_name / struct_file_name
@@ -1081,57 +1085,71 @@ class {struct_name} {{
 public:
 '''
 
+        if borrowed_fields:
+            content += "    struct Fields {\n"
+            for index, field in enumerate(struct.fields):
+                if field.carries_borrowed_data:
+                    schema_index = field.schema_index if field.schema_index is not None else index
+                    content += (
+                        f"        static constexpr rpp::BorrowedFieldIndex "
+                        f"{field.name}{{{schema_index}}};\n"
+                    )
+            content += "    };\n"
+
+        borrowed_factory = ""
+        wire_reader = "reader_"
+        list_wrapper = "ListConst"
+        if borrowed_fields:
+            borrowed_factory = """
+            static Const construct_with_borrowed(
+                Wire::Reader reader, std::shared_ptr<void> lifetime,
+                std::unique_ptr<rpp::BorrowedDataFields> fields)
+            {
+                return Const(reader, rpp::BorrowedMessageBacking::attach(
+                    std::move(lifetime), std::move(fields)));
+            }"""
+            wire_reader = (
+                "rpp::BorrowedMessageBacking::wire_reader<Wire>(reader_, message_backing_owner_)"
+            )
+            list_wrapper = "BorrowedListConst"
+
         content += f'''
 
     class Const {{
 
         private:
-            schema::{lib_name}::{struct_name}::Reader reader_;
+            using Wire = schema::{lib_name}::{struct_name};
+            Wire::Reader reader_;
             std::unique_ptr<capnp::MallocMessageBuilder> orphaned_msg_builder_;
-            std::shared_ptr<void> message_lifetime_;
+            std::shared_ptr<void> message_backing_owner_;
         public:
-            Const(schema::{lib_name}::{struct_name}::Reader reader,
-                  std::shared_ptr<void> lifetime = nullptr)
-            : reader_(reader), message_lifetime_(std::move(lifetime)) {{}}
+            Const(Wire::Reader reader, std::shared_ptr<void> lifetime = nullptr)
+            : reader_(reader), message_backing_owner_(std::move(lifetime)) {{}}
             virtual ~Const() = default;
             Const(const {struct_name}& main_wrapper);
             Const({struct_name}&& main_wrapper)
             : reader_(main_wrapper.builder_.asReader()),
               orphaned_msg_builder_(std::move(main_wrapper.msg_builder_)) {{}}
 
-            Const(Const&& other) noexcept
-            : reader_(other.reader_),
-              orphaned_msg_builder_(std::move(other.orphaned_msg_builder_)),
-              message_lifetime_(std::move(other.message_lifetime_)) {{}}
-
-            Const& operator=(Const&& other) noexcept {{
-                if (this != &other) {{
-                    reader_ = other.reader_;
-                    orphaned_msg_builder_ = std::move(other.orphaned_msg_builder_);
-                    message_lifetime_ = std::move(other.message_lifetime_);
-                }}
-                return *this;
-            }}
-
+            Const(Const&& other) noexcept = default;
+            Const& operator=(Const&& other) noexcept = default;
             Const(const Const& other) = delete;
             Const& operator=(const Const& other) = delete;
 
-            operator schema::{lib_name}::{struct_name}::Reader() const {{ return reader_; }}
+            operator Wire::Reader() const {{ return {wire_reader}; }}
             Const shallow_copy() const {{
-                return Const(this->reader_, this->message_lifetime_);
+                return Const(reader_, message_backing_owner_);
             }}
-            static Const from_wire(schema::{lib_name}::{struct_name}::Reader reader) {{
+            static Const from_wire(Wire::Reader reader) {{
                 // The reader can include child data and fields from newer schemas.
                 const auto words = rpp::message_segment_words(reader.totalSize().wordCount);
                 auto message = std::make_unique<capnp::MallocMessageBuilder>(words);
                 message->setRoot(reader);
-                schema::{lib_name}::{struct_name}::Reader copied_reader =
-                    message->getRoot<schema::{lib_name}::{struct_name}>();
-                Const result(copied_reader);
+                Const result(message->getRoot<Wire>().asReader());
                 result.orphaned_msg_builder_ = std::move(message);
                 return result;
-            }}
-        using List = rpp::ListConst<{struct_name}>;
+            }}{borrowed_factory}
+        using List = rpp::{list_wrapper}<{struct_name}>;
 '''
 
         # FIELD ACCESSORS
@@ -1140,9 +1158,16 @@ public:
             field_type = parse_type_name_from_type_info(field.type, lib_name=lib_name, fully_qualified=True)
             field_name = field.name
             field_name_pascal = to_pascal_case(field_name)
+            field_backing_owner = (
+                f"rpp::BorrowedMessageBacking::child(message_backing_owner_, Fields::{field_name})"
+                if field.carries_borrowed_data else "message_backing_owner_"
+            )
             if field.type.kind == "struct":
                 content += f'''
-            inline {field_type}::Const {field_name}() const {{ return {field_type}::Const(reader_.get{field_name_pascal}(), message_lifetime_); }}\n
+            inline {field_type}::Const {field_name}() const {{
+                return {field_type}::Const(
+                    reader_.get{field_name_pascal}(), {field_backing_owner});
+            }}\n
 '''
             elif field.type.kind == "list":
                 element_type = parse_type_name_from_type_info(field.type.element_type, lib_name=lib_name, fully_qualified=True)
@@ -1151,14 +1176,25 @@ public:
                 else:
                     list_type = f"rpp::ListConst<{element_type}>"
                 content += f'''
-            inline {list_type} {field_name}() const {{ return {list_type}{{reader_.get{field_name_pascal}(), message_lifetime_}}; }}\n
+            inline {list_type} {field_name}() const {{
+                return {list_type}{{reader_.get{field_name_pascal}(), {field_backing_owner}}};
+            }}\n
 '''
             else:
                 if field_type == "rpp::Data":
                     content += f'''
             inline rpp::DataConst {field_name}() const {{
-                return rpp::DataConst(reader_.get{field_name_pascal}(), message_lifetime_);
-            }}\n
+'''
+                    if field.carries_borrowed_data:
+                        content += f'''                return rpp::BorrowedMessageBacking::data(
+                    reader_.get{field_name_pascal}(), message_backing_owner_, Fields::{field_name});
+'''
+                    else:
+                        content += f'''
+                return rpp::DataConst(reader_.get{field_name_pascal}(), message_backing_owner_);
+'''
+                    content += '''
+            }\n
 '''
                 else:
                     getter_suffix = ""
@@ -1177,7 +1213,9 @@ public:
 '''
 
         content += make_as_struct_method_string(struct_name, struct.fields,
-                lib_name, indent="            ", accessor_name="reader_")
+                lib_name, indent="            ",
+                accessor_name="wire" if borrowed_fields else "reader_",
+                accessor_setup="const auto wire = static_cast<Wire::Reader>(*this);" if borrowed_fields else "")
         content += '    };\n'  # Close the Const class definition
         content += f'''
 

@@ -11,7 +11,6 @@ import pytest
 
 from rpp_plugin_registrator.library_manager import LibraryManager
 from rpp_plugin_registrator.library_registration_status import compute_library_registration_status
-from rpp_plugin_registrator.plugin_registrator import cpp as cpp_registrator
 import rpp_plugin_registrator.plugin_type_registrator as registry_api
 from rpp_plugin_registrator import registry_config as rp
 
@@ -733,7 +732,6 @@ interface TestType1 $Anot.plugin("test") {
 
         class_name = "MockControllerPlugin"
         interface_header = self.cpp_scaffold_path / "rpp_plugin_types" / "testlib" / f"{class_name}.hpp"
-        wrapper_file = cpp_registrator.get_tmp_dir_for_compilation(interface_header, class_name) / f"{class_name}__.cpp"
         compiler_invocations = []
         original_popen = subprocess.Popen
 
@@ -742,7 +740,10 @@ interface TestType1 $Anot.plugin("test") {
             if Path(command[0]).name not in {"g++", "cl"}:
                 return original_popen(command, *args, **kwargs)
 
-            compiler_invocations.append((list(command), wrapper_file.read_text(encoding="utf-8")))
+            wrapper_file = next(Path(argument) for argument in command
+                                if Path(argument).name == f"{class_name}__.cpp")
+            compiler_invocations.append((list(command), wrapper_file,
+                                         wrapper_file.read_text(encoding="utf-8")))
             shared_library = Path(command[command.index("-o") + 1])
             shared_library.write_text("dummy shared object content", encoding="utf-8")
             process = MagicMock()
@@ -761,15 +762,16 @@ interface TestType1 $Anot.plugin("test") {
         entry = entries[0] if isinstance(entries, list) else entries
 
         assert len(compiler_invocations) == 1
-        compile_command, wrapper_source = compiler_invocations[0]
-        assert str(wrapper_file) in compile_command
+        compile_command, wrapper_file, wrapper_source = compiler_invocations[0]
+        assert wrapper_file.parent != interface_header.parent
+        assert not wrapper_file.parent.exists()
         generated_schemas = self.cpp_scaffold_path / "capnp_gen"
         assert str(generated_schemas / "testlib" / f"{class_name}.capnp.c++") in compile_command
         assert str(generated_schemas / "secondlib" / "supporting_struct.capnp.c++") in compile_command
         assert f"-I{self.cpp_scaffold_path}" in compile_command
         assert ("/LD" if sys.platform.startswith("win") else "-shared") in compile_command
         assert "-lcapnp" in compile_command
-        assert f"#include <{interface_header}>" in wrapper_source
+        assert f"#include <{interface_header.as_posix()}>" in wrapper_source
         assert f"new testlib::{class_name}::AdapterServer(" in wrapper_source
         assert f"new testlib::{class_name}::AdapterClient(" in wrapper_source
 

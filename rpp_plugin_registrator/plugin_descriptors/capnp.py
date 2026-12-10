@@ -29,6 +29,7 @@ PLUGIN_ANNOTATION_ID = "0xabcd000000000000"
 LIFECYCLE_STATE_ANNOTATION_ID = "0xabcde00000000000"
 HINT_SIZE_ANNOTATION_ID = "0xabcdef0000000000"
 OPTIONAL_METHOD_ANNOTATION_ID = 0xabcdef1000000000
+ALLOW_BORROWED_DATA_ANNOTATION_ID = 0xabcdef2000000000
 
 
 def bind_lifecycle_state(interface, node, loaded):
@@ -215,16 +216,51 @@ def _field_hint_size(field, field_type: TypeInfo) -> Optional[int]:
     return hint
 
 
+def _carries_borrowed_data(field, visited: set[int] | None = None) -> bool:
+    proto = field.proto
+    if proto.which() != "slot":
+        return False
+    field_type = proto.slot.type
+    if any(annotation.id == ALLOW_BORROWED_DATA_ANNOTATION_ID for annotation in proto.annotations):
+        if field_type.which() != "data":
+            raise ValueError(f"Field {proto.name}: allowBorrowedData requires a Data field")
+        return True
+
+    while field_type.which() == "list":
+        field_type = field_type.list.elementType
+    if field_type.which() not in ("struct", "anyPointer"):
+        return False
+
+    try:
+        schema = field.schema
+        while isinstance(schema, capnp._ListSchema):
+            schema = schema.elementType
+    except capnp.KjException:
+        return False
+    if not hasattr(schema, "fields_list"):
+        return False
+    if visited is None:
+        visited = set()
+    if schema.node.id in visited:
+        return False
+    visited.add(schema.node.id)
+    return any(_carries_borrowed_data(child, visited) for child in schema.fields.values())
+
+
 def build_struct_description(msg, struct_node, parser, dependencies) -> StructInfo:
     class_name = struct_node.displayName.split(':')[-1]
     fields = []
+    schema_indices = {field.name: index for index, field in enumerate(struct_node.struct.fields)}
     for key, value in msg.schema.fields.items():
         field_name = key
         field_type = parse_capnp_type_from_param(value, parser, dependencies)
+        carries_borrowed_data = _carries_borrowed_data(value)
         fields.append(FieldInfo(
             name=field_name,
             type=field_type,
             hint_size=_field_hint_size(value, field_type),
+            schema_index=schema_indices[field_name] if carries_borrowed_data else None,
+            carries_borrowed_data=carries_borrowed_data,
         ))
     return StructInfo(
         name=class_name,

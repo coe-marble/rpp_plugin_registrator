@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from rpp_plugin_registrator.library_manager import LibraryManager
 from rpp_plugin_registrator.plugin_registrator import cpp, cpp_helpers
 
 from rpp_plugin_registrator.plugin_registrator.cpp_helpers import (
@@ -123,6 +124,28 @@ def test_missing_ros_metadata_preserves_ordinary_include_flags(ros_installation)
     packages.get_package_share_directory = Mock(side_effect=LookupError("rclpy"))
 
     assert get_cpp_include_flags([str(prefix / "include")]) == [f"-I{prefix / 'include'}"]
+
+
+@pytest.mark.parametrize("urls", [
+    "<url>https://example.org/bondcpp</url>",
+    '<url type="website">https://example.org/bondcpp</url>',
+    '<url type="website">https://example.org/bondcpp</url>'
+    '<url type="bugtracker">https://example.org/bondcpp/issues</url>',
+])
+def test_ros_dependency_lookup_accepts_package_urls(ros_installation, urls):
+    prefix, _ = ros_installation
+    package_directory = prefix / "share" / "bondcpp"
+    package_directory.mkdir(parents=True)
+    (package_directory / "package.xml").write_text(
+        f"<package><name>bondcpp</name><version>4.0.0</version>{urls}</package>",
+        encoding="utf-8",
+    )
+    manager = LibraryManager.__new__(LibraryManager)
+
+    dependency = cpp_helpers.try_get_ros_dependency_info("bondcpp", manager)
+
+    assert dependency["Version"] == "4.0.0"
+    assert manager.load_package_file(package_directory)["URL"] == "https://example.org/bondcpp"
 
 
 def test_plugin_compilation_uses_system_flags_for_ros_headers(tmp_path, monkeypatch, ros_installation):

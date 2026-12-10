@@ -156,20 +156,21 @@ def test_struct_const_scaffold_propagates_response_lifetime(tmp_path):
 
     header = (tmp_path / "cpp/rpp_schema/rpp_testing/StateEnvelope.hpp").read_text()
     assert "#include <rpp_cpp/list_definitions.hpp>" in header
-    assert "std::shared_ptr<void> message_lifetime_;" in header
+    assert "std::shared_ptr<void> message_backing_owner_;" in header
     assert "std::shared_ptr<void> lifetime = nullptr" in header
-    assert "message_lifetime_(std::move(lifetime))" in header
-    assert "return Const(this->reader_, this->message_lifetime_);" in header
+    assert "message_backing_owner_(std::move(lifetime))" in header
+    assert "return Const(reader_, message_backing_owner_);" in header
     assert (
-        "::rpp_schema::rpp_common::Pose2D::Const(reader_.getPose(), message_lifetime_)"
+        "::rpp_schema::rpp_common::Pose2D::Const(\n"
+        "                    reader_.getPose(), message_backing_owner_)"
         in header
     )
     assert (
         "::rpp_schema::rpp_common::Pose2D::Const::List{reader_.getHistory(), "
-        "message_lifetime_}"
+        "message_backing_owner_}"
         in header
     )
-    assert "rpp::DataConst(reader_.getPayload(), message_lifetime_)" in header
+    assert "rpp::DataConst(reader_.getPayload(), message_backing_owner_)" in header
 
 
 @pytest.mark.parametrize("dependency_library", ["rpp_common", "rpp_control"])

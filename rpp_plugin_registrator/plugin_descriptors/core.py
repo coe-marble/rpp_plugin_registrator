@@ -66,6 +66,8 @@ class FieldInfo:
     name: str
     type: TypeInfo
     hint_size: Optional[int] = None
+    schema_index: Optional[int] = None
+    carries_borrowed_data: bool = False
 
     def as_dict(self) -> Dict[str, Any]:
         result = {
@@ -140,6 +142,7 @@ class PluginValidationData:
     fully_qualified_plugin_class_name: str
     fully_qualified_class_name: str
     class_name: str
+    compilation_directory: Path | None = None
 
     def as_dict(self) -> Dict[str, Any]:
         return {

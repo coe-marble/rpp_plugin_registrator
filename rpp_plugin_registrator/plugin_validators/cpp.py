@@ -11,7 +11,7 @@ from ..plugin_registrator.cpp import (
     CppCompilationError,
     compile_cpp_plugin,
     validation_build_type,
-    get_tmp_dir_for_compilation
+    create_tmp_dir_for_compilation
 )
 
 def early_return_invalid(message: str) -> PluginValidationResult:
@@ -74,10 +74,8 @@ def validate_cpp_plugin(desc: PluginInfo, plugin_types: Dict[str, PluginTypeInfo
 
     plugin_type_info = plugin_types[plugin_type]
     suppress_warnings = True
-    tmp_out_dir = get_tmp_dir_for_compilation(source_file, class_name)
-    if not tmp_out_dir.exists():
-        tmp_out_dir.mkdir(parents=True, exist_ok=True)
-    # try and compile the plugin source file to check for errors
+    tmp_out_dir = create_tmp_dir_for_compilation(class_name)
+    keep_compilation = False
     cmd = []
     try:
         compile_error, cmd, _ = compile_cpp_plugin(
@@ -91,31 +89,29 @@ def validate_cpp_plugin(desc: PluginInfo, plugin_types: Dict[str, PluginTypeInfo
             build_type=validation_build_type(desc.build_type)
         )
         if compile_error:
-            if tmp_out_dir.exists():
-                shutil.rmtree(str(tmp_out_dir))
             return early_return_invalid(str(CppCompilationError(class_name, compile_error)))
+        result = PluginValidationResult(
+            is_valid=True,
+            message="C++ plugin validated successfully.",
+            validation_data=PluginValidationData(
+                plugin_type=plugin_type,
+                plugin_type_library=plugin_type_info.get("Library"),
+                plugin_type_class_name=plugin_type_info.get("ClassName"),
+                plugin_type_source_file=plugin_type_info.get("SourceFile"),
+                fully_qualified_plugin_class_name=plugin_type_info.get("FullyQualifiedClassName"),
+                fully_qualified_class_name=plugin_type,
+                class_name=class_name,
+                compilation_directory=tmp_out_dir if persist_compiled_files else None,
+            ),
+        )
+        keep_compilation = persist_compiled_files
+        return result
     except Exception as e:
         full_command = " ".join(cmd)
-        if tmp_out_dir.exists():
-            shutil.rmtree(str(tmp_out_dir))
         return early_return_invalid(
             f"Error during compilation of plugin class '{class_name}' "
             + f"in file '{source_file}'.\nCommand: {full_command}\nError: {str(e)}"
         )
-
-    if not persist_compiled_files and tmp_out_dir.exists():
-        shutil.rmtree(str(tmp_out_dir))
-
-    return PluginValidationResult(
-        is_valid=True,
-        message="C++ plugin validation not implemented yet.",
-        validation_data=PluginValidationData(
-            plugin_type=plugin_type,
-            plugin_type_library=plugin_type_info.get("Library"),
-            plugin_type_class_name=plugin_type_info.get("ClassName"),
-            plugin_type_source_file=plugin_type_info.get("SourceFile"),
-            fully_qualified_plugin_class_name=plugin_type_info.get("FullyQualifiedClassName"),
-            fully_qualified_class_name=plugin_type,
-            class_name=class_name,
-        )
-    )
+    finally:
+        if not keep_compilation:
+            shutil.rmtree(tmp_out_dir, ignore_errors=True)

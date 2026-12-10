@@ -1,4 +1,5 @@
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import shutil
 import sys
 import subprocess
 from dataclasses import dataclass
+from tempfile import TemporaryDirectory
 
 from rpp_plugin_registrator.build_profiles import compiler_flags, normalize_build_type
 from rpp_common.logger import RppLogger
@@ -36,7 +38,7 @@ from .cpp_helpers import (
     get_plugin_type_shared_library_flags,
     get_cpp_shared_libraries_path,
     get_rpp_cpp_shared_libraries,
-    get_tmp_dir_for_compilation,
+    create_tmp_dir_for_compilation,
     register_cpp_plugin_source,
     register_cpp_plugin_type_source
 )
@@ -53,7 +55,7 @@ def wrap_cpp_source_to_plugin_type_structure(source_file: str,
         out_dir: Path, class_name: str, lib_name: str) -> str:
     wrapped_source = register_cpp_plugin_type_source()
     source = wrapped_source.format(class_name=class_name,
-            plugin_type_source_file=source_file, lib_name=lib_name)
+            plugin_type_source_file=Path(source_file).absolute().as_posix(), lib_name=lib_name)
     dest_file = out_dir / f"{class_name}__.cpp"
     with open(dest_file, "w", encoding="utf-8") as f:
         f.write(source)
@@ -63,8 +65,11 @@ def wrap_cpp_source_to_plugin_type_structure(source_file: str,
 def wrap_cpp_source_to_plugin_structure(source_file: str,
         out_dir: Path, class_name: str, lib_name: str, plugin_type: str) -> str:
     wrapped_source = register_cpp_plugin_source()
+    # The wrapper lives in system temp. Quoted includes inside the plugin still
+    # resolve relative to the plugin header included here.
     source = wrapped_source.format(class_name=class_name,
-            lib_namespace="", plugin_type=plugin_type, source_file=source_file)
+            lib_namespace="", plugin_type=plugin_type,
+            source_file=Path(source_file).absolute().as_posix())
     dest_file = out_dir / f"{class_name}__.cpp"
     with open(dest_file, "w", encoding="utf-8") as f:
         f.write(source)
@@ -230,6 +235,20 @@ def _has_compiled_profile(directory: Path, class_name: str, build_type: str) -> 
             profile.get("build_type") == build_type)
 
 
+def _publish_compiled_library(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        source.replace(destination)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        # A registry on another filesystem still needs an atomic replacement.
+        with TemporaryDirectory(prefix=".rpp-publish-", dir=destination.parent) as directory:
+            staged = Path(directory) / destination.name
+            shutil.copy2(source, staged)
+            staged.replace(destination)
+
+
 @dataclass
 class PreparedCppPlugin:
     result: PluginRegistrationResult
@@ -238,8 +257,7 @@ class PreparedCppPlugin:
     directory: Path
 
     def publish(self) -> None:
-        self.destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(self.source, self.destination)
+        _publish_compiled_library(self.source, self.destination)
 
     def discard(self) -> None:
         shutil.rmtree(self.directory, ignore_errors=True)
@@ -256,15 +274,17 @@ def register_cpp_plugin(plugin_info: PluginInfo) -> PluginRegistrationResult:
 
 def prepare_cpp_plugin(plugin_info: PluginInfo) -> PreparedCppPlugin:
     """Compile and inspect one independent plugin, without publishing registry files."""
-    directory = get_tmp_dir_for_compilation(plugin_info.info["SourceFile"], plugin_info.info["ClassName"])
+    directory = plugin_info.validation_data.compilation_directory
+    if directory is None or not directory.is_dir():
+        directory = create_tmp_dir_for_compilation(plugin_info.info["ClassName"])
     try:
-        return _prepare_cpp_plugin(plugin_info)
+        return _prepare_cpp_plugin(plugin_info, directory)
     except BaseException:
         shutil.rmtree(directory, ignore_errors=True)
         raise
 
 
-def _prepare_cpp_plugin(plugin_info: PluginInfo) -> PreparedCppPlugin:
+def _prepare_cpp_plugin(plugin_info: PluginInfo, tmp_out_dir: Path) -> PreparedCppPlugin:
     """
     Registers a C++ plugin based on the provided description.
 
@@ -275,11 +295,9 @@ def _prepare_cpp_plugin(plugin_info: PluginInfo) -> PreparedCppPlugin:
     source_file = description.get("SourceFile")
     class_name = description.get("ClassName")
     library = description.get("Library")
-    tmp_out_dir = get_tmp_dir_for_compilation(source_file, class_name)
     requested_profile = normalize_build_type(plugin_info.build_type or get_setting("BUILD_TYPE"))
     validation_profile = validation_build_type(requested_profile)
     if not _has_compiled_profile(tmp_out_dir, class_name, validation_profile):
-        tmp_out_dir.mkdir(parents=True, exist_ok=True)
         plugin_type_library = plugin_info.validation_data.plugin_type_library
         plugin_type = plugin_info.validation_data.plugin_type
         compile_error, _, _ = compile_cpp_plugin(
@@ -352,8 +370,7 @@ class PreparedCppPluginType:
     directory: Path
 
     def publish(self) -> None:
-        self.destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(self.source, self.destination)
+        _publish_compiled_library(self.source, self.destination)
 
     def discard(self) -> None:
         shutil.rmtree(self.directory, ignore_errors=True)
@@ -373,20 +390,18 @@ def prepare_cpp_plugin_interface(plugin_type_info: PluginTypeInfo) -> PreparedCp
     class_name = description.get("ClassName")
     lib_name = description.get("Library")
     hpp_source_file = get_app_interfaces_path() / "cpp" / "rpp_plugin_types" / lib_name / f"{class_name}.hpp"
-    tmp_out_dir = get_tmp_dir_for_compilation(hpp_source_file, class_name)
     registration_profile = normalize_build_type(plugin_type_info.build_type or get_setting("BUILD_TYPE"))
+    tmp_out_dir = create_tmp_dir_for_compilation(class_name)
     try:
-        if not _has_compiled_profile(tmp_out_dir, class_name, registration_profile):
-            tmp_out_dir.mkdir(parents=True, exist_ok=True)
-            compile_error, _, _ = compile_cpp_plugin_type(
-                source_file=hpp_source_file,
-                plugin_type_info=plugin_type_info,
-                out_dir=tmp_out_dir,
-                suppress_warnings=True,
-                build_type=registration_profile
-            )
-            if compile_error:
-                raise CppCompilationError(class_name, compile_error)
+        compile_error, _, _ = compile_cpp_plugin_type(
+            source_file=hpp_source_file,
+            plugin_type_info=plugin_type_info,
+            out_dir=tmp_out_dir,
+            suppress_warnings=True,
+            build_type=registration_profile
+        )
+        if compile_error:
+            raise CppCompilationError(class_name, compile_error)
         destination = (get_cpp_shared_libraries_path(description["Library"], is_plugin=False) /
                        f"{class_name}.so")
         return PreparedCppPluginType(tmp_out_dir / f"{class_name}.so", destination, tmp_out_dir)
@@ -425,8 +440,12 @@ def extract_plugin_metadata(shared_lib_path: Path, class_name: str) -> dict:
 
 
 def get_cpp_plugin_info_string_from_debug_symbols(
-            shared_lib_path: Path, class_name: str) -> Dict[str, Any]:
-    path = get_tmp_dir_for_compilation(shared_lib_path.parent, class_name)
+            shared_lib_path: Path, class_name: str) -> str:
+    with TemporaryDirectory(prefix=f"rpp-gdb-{class_name}-") as directory:
+        return _inspect_cpp_plugin(shared_lib_path.absolute(), class_name, Path(directory))
+
+
+def _inspect_cpp_plugin(shared_lib_path: Path, class_name: str, path: Path) -> str:
     dummy_source = dummy_cpp_plugin_source_for_debug_symbols()
     gdb_source = gdb_analyze_source_template()
     dummy_source_file = path / f"dummy_{class_name}.cpp"

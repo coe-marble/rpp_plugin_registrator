@@ -1,6 +1,8 @@
+import errno
 import json
 import logging
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, Mock
 
@@ -66,7 +68,6 @@ def test_registration_reuses_symbol_rich_builds_and_recompiles_release(
     registry = tmp_path / "registry"
     installed = registry / "plugins"
     installed.mkdir(parents=True)
-    monkeypatch.setattr(cpp, "get_tmp_dir_for_compilation", lambda *args: staged)
     monkeypatch.setattr(cpp, "get_app_registry_path", lambda: registry)
     monkeypatch.setattr(cpp, "get_cpp_shared_libraries_path", lambda *args, **kwargs: installed)
     monkeypatch.setattr(cpp, "get_plugin_type_shared_library_path", lambda *args: "ExampleType.so")
@@ -88,7 +89,8 @@ def test_registration_reuses_symbol_rich_builds_and_recompiles_release(
         info={"SourceFile": "example.hpp", "ClassName": "Example", "Library": "examples"},
         build_type=profile if per_plugin else None,
         validation_data=SimpleNamespace(plugin_type_library="examples", plugin_type="examples::Type",
-                                        plugin_type_class_name="Type"),
+                                        plugin_type_class_name="Type",
+                                        compilation_directory=staged),
     )
     if staged_registration:
         prepared = cpp.prepare_cpp_plugin(info)
@@ -110,6 +112,75 @@ def test_registration_reuses_symbol_rich_builds_and_recompiles_release(
 def test_directory_without_profile_is_not_reused(tmp_path):
     (tmp_path / "Example.so").write_text("old binary")
     assert not cpp._has_compiled_profile(tmp_path, "Example", "RelWithDebInfo")
+
+
+def test_cpp_validation_keeps_independent_builds_in_system_temp(tmp_path, monkeypatch):
+    from rpp_plugin_registrator.plugin_descriptors.core import PluginInfo
+    from rpp_plugin_registrator.plugin_validators import cpp as validator
+
+    scratch = tmp_path / "system-temp"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    monkeypatch.setattr(cpp, "get_setting", lambda name: "Debug")
+    source_directory = tmp_path / "sources"
+    source_directory.mkdir()
+    (source_directory / "example.hpp").touch()
+    monkeypatch.chdir(tmp_path)
+    source_file = Path("sources/example.hpp")
+    plugin = PluginInfo(info={
+        "SourceFile": str(source_file),
+        "ClassName": "Example",
+        "DeclaredPluginType": "examples::Type",
+    })
+    plugin_types = {"examples::Type": {"Library": "examples", "ClassName": "Type"}}
+    build_directories = []
+
+    def compile_plugin(**kwargs):
+        directory = kwargs["out_dir"]
+        build_directories.append(directory)
+        wrapper = cpp.wrap_cpp_source_to_plugin_structure(
+            kwargs["source_file"], directory, "Example", "examples", "examples::Type")
+        assert f'#include <{source_file.absolute().as_posix()}>' in Path(wrapper).read_text()
+        return None, [], directory / "Example.so"
+
+    monkeypatch.setattr(validator, "compile_cpp_plugin", compile_plugin)
+    retained = validator.validate_cpp_plugin(plugin, plugin_types, "examples", persist_compiled_files=True)
+    discarded = validator.validate_cpp_plugin(plugin, plugin_types, "examples")
+
+    assert retained.is_valid, retained.message
+    assert discarded.is_valid, discarded.message
+    first, second = build_directories
+    assert first != second
+    assert first.parent == second.parent == scratch
+    assert retained.validation_data.compilation_directory == first
+    assert first.is_dir()
+    assert discarded.validation_data.compilation_directory is None
+    assert not second.exists()
+    assert list(source_directory.iterdir()) == [source_file.absolute()]
+
+
+def test_publishing_from_another_filesystem_replaces_after_staging(tmp_path, monkeypatch):
+    source = tmp_path / "build" / "Example.so"
+    source.parent.mkdir()
+    source.write_text("new binary")
+    destination = tmp_path / "registry" / "Example.so"
+    destination.parent.mkdir()
+    destination.write_text("old binary")
+    replace = Path.replace
+
+    def replace_across_filesystem(path, target):
+        if path == source:
+            raise OSError(errno.EXDEV, "Cross-device link")
+        assert path.parent.parent == destination.parent
+        assert destination.read_text() == "old binary"
+        assert path.read_text() == "new binary"
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", replace_across_filesystem)
+    cpp._publish_compiled_library(source, destination)
+
+    assert destination.read_text() == "new binary"
+    assert list(destination.parent.iterdir()) == [destination]
 
 
 @pytest.mark.parametrize("language", ["cpp", "python"])
@@ -217,7 +288,12 @@ def test_plugin_type_compilation_honors_explicit_build_type(
     staged = tmp_path / "staged"
     installed = tmp_path / "installed"
     installed.mkdir()
-    monkeypatch.setattr(cpp, "get_tmp_dir_for_compilation", lambda *args: staged)
+
+    def create_directory(class_name):
+        staged.mkdir()
+        return staged
+
+    monkeypatch.setattr(cpp, "create_tmp_dir_for_compilation", create_directory)
     monkeypatch.setattr(cpp, "get_cpp_shared_libraries_path", lambda *args, **kwargs: installed)
 
     def compile_type(**kwargs):
@@ -242,7 +318,6 @@ def test_plugin_type_compilation_honors_explicit_build_type(
 
 
 def test_metadata_failure_preserves_loader_diagnostics_from_gdb_stderr(monkeypatch, tmp_path):
-    monkeypatch.setattr(cpp, "get_tmp_dir_for_compilation", lambda *args: tmp_path)
     monkeypatch.setattr(cpp, "get_setting", lambda name: None)
     monkeypatch.setattr(cpp, "_compile_rpp_file",
         Mock(return_value=(None, [], tmp_path / "dummy_Example.out")))
@@ -289,7 +364,8 @@ def test_compiler_diagnostics_are_streamed_and_preserved_on_failure(
 
         staged = tmp_path / "staged"
         monkeypatch.setattr(cpp, "get_app_interfaces_path", lambda: tmp_path)
-        monkeypatch.setattr(cpp, "get_tmp_dir_for_compilation", lambda *args: staged)
+        staged.mkdir()
+        monkeypatch.setattr(cpp, "create_tmp_dir_for_compilation", lambda name: staged)
         monkeypatch.setattr(cpp, "compile_cpp_plugin_type",
             Mock(return_value=(error, [], staged / "Example.so")))
         description = PluginTypeInfo(
