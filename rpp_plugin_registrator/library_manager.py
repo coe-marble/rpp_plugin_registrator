@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from typing import Any, Union
 import json5
 import os, sys
@@ -38,6 +37,7 @@ from rpp_plugin_registrator.registry_config import (
     LIBRARY_PLUGINS_FILENAME,
     LIBRARY_PLUGIN_TYPES_KEY,
     LIBRARY_PLUGINS_KEY,
+    LIBRARY_REGISTERED_VERSION_KEY,
     LIBRARY_REGISTRATOR_VERSION_KEY,
 )
 from rpp_plugin_registrator.payload_builders import (
@@ -495,7 +495,7 @@ class LibraryManager:
 
     # Library Management Methods
     def refresh_plugin_library(self, lib_name, throw=True, *, build_type: str | None = None,
-                               jobs: int = 4, progress=None):
+                               jobs: int = 4, progress=None, skip_current: bool = False):
         """Build types before plugins, reusing recorded profiles unless overridden."""
         if build_type is not None:
             build_type = normalize_build_type(build_type)
@@ -506,6 +506,10 @@ class LibraryManager:
             raise ValueError(f"Library '{lib_name}' is not a valid library")
 
         source_root = Path(path).resolve()
+        if skip_current:
+            source_version = self.load_package_file(path).get("Version")
+            if self._skip_current_library(path, source_version):
+                return
 
         def relative_source(source):
             return Path(os.path.relpath(Path(source).resolve(), source_root)).as_posix()
@@ -524,6 +528,14 @@ class LibraryManager:
             plugins = load_json5(Path(self._plugins_path(path)))
         except Exception as e:
             raise ValueError(f"Failed to load plugins.json for library '{lib_name}': {e}")
+
+        manifest_path = self._manifest_path(self.lib_name_from_path(path))
+        if manifest_path.is_file():
+            manifest = self.load_lib_manifest(path)
+            if manifest.get(LIBRARY_REGISTRATOR_VERSION_KEY) is not None:
+                # An interrupted or partial refresh must be retried, even at the same version.
+                manifest[LIBRARY_REGISTERED_VERSION_KEY] = None
+                self.save_lib_manifest(path, manifest)
 
         logger.info("Refreshing library %s (profile: %s; compile jobs: %d)",
                     lib_name, build_type or "recorded profiles or registry default", jobs)
@@ -741,45 +753,59 @@ class LibraryManager:
                     discarded.add(id(result))
 
     def register_plugin_library(self, path, link_register=False, *, build_type: str | None = None,
-                                jobs: int = 4, progress=None):
+                                jobs: int = 4, progress=None, override: bool = False):
         """Register a plugin library."""
         if build_type is not None:
             build_type = normalize_build_type(build_type)
         reg_path = rp.get_app_libraries_path()
         lib_path = Path(path).resolve()
-        dest_path = Path(reg_path) / lib_path.name
+        lib_name = lib_path.name
+        dest_path = Path(reg_path) / lib_name
+        json_path = Path(reg_path) / f"{lib_name}.json"
+        existing_link = load_json5(json_path) if json_path.is_file() else None
+        if (link_register and dest_path.exists()) or (not link_register and existing_link is not None):
+            raise FileExistsError(f"Library '{lib_name}' is already registered with a different install mode")
 
-        json_path = dest_path.with_suffix('.json')
-        if not link_register:
-            if dest_path.exists():
-                raise FileExistsError(f"Library '{lib_path.name}' already exists in registry")
-        else:
-            info = self.get_library_info(lib_path, only_registered=False)
-            if json_path.exists():
-                raise FileExistsError(f"Library '{lib_path.name}' already exists in registry")
+        same_link = existing_link is not None and Path(existing_link["Path"]).resolve() == lib_path
+        options = {"build_type": build_type}
+        if jobs != 4:
+            options["jobs"] = jobs
+        if progress is not None:
+            options["progress"] = progress
 
-        metadata_root = self._manifest_path(lib_path.name).parent
+        if link_register or dest_path.exists():
+            info = (self.get_library_info(lib_path, only_registered=False)
+                    if link_register else self.load_package_file(lib_path))
+            registered_path = lib_path if same_link else dest_path
+            if (same_link or dest_path.is_dir()) and not override:
+                if self._skip_current_library(registered_path, info.get("Version")):
+                    return str(registered_path)
+
+        if same_link or (not link_register and lib_path == dest_path):
+            self.refresh_plugin_library(lib_name, **options)
+            return str(lib_path)
+
+        if not link_register and (lib_path.is_relative_to(dest_path) or dest_path.is_relative_to(lib_path)):
+            raise ValueError(f"Library source '{lib_path}' and destination '{dest_path}' overlap")
+
+        metadata_root = self._manifest_path(lib_name).parent
         with restore_on_failure(
                 files=[rp.get_app_registry_json_path(), *([json_path] if link_register else [])],
                 trees=[metadata_root, *([] if link_register else [dest_path])]):
             if link_register:
-                with open(json_path, 'w', encoding=self.file_text_encoding) as f:
-                    json.dump({
-                        'Path': str(lib_path),
-                        'Library': info['Library'],
-                        'Version': info.get('Version', '0.0.1')
-                    }, f, indent=4)
+                write_json(json_path, {
+                    'Path': str(lib_path),
+                    'Library': info['Library'],
+                    'Version': info.get('Version', '0.0.1'),
+                }, indent=4)
             else:
+                if dest_path.exists():
+                    shutil.rmtree(dest_path)
                 shutil.copytree(lib_path, dest_path)
                 lib_path = dest_path
 
-            self.ensure_library_structure(lib_path, lib_path.name)
-            options = {"build_type": build_type}
-            if jobs != 4:
-                options["jobs"] = jobs
-            if progress is not None:
-                options["progress"] = progress
-            self.refresh_plugin_library(lib_path.name, **options)
+            self.ensure_library_structure(lib_path, lib_name)
+            self.refresh_plugin_library(lib_name, **options)
 
         return str(lib_path)
 
@@ -996,9 +1022,31 @@ class LibraryManager:
         manifest_file = self._manifest_path(lib_name)
         write_json(Path(manifest_file), manifest_data, indent=4, sort_keys=False)
 
+    def _skip_current_library(self, lib_path, source_version):
+        """Check the versions recorded by a completed registration."""
+        lib_name = self.lib_name_from_path(lib_path)
+        if not source_version or not self._manifest_path(lib_name).is_file():
+            return False
+        manifest = self.load_lib_manifest(lib_path)
+        registrator_version = current_registrator_version()
+        if manifest.get(LIBRARY_REGISTRATOR_VERSION_KEY) != registrator_version:
+            return False
+        if LIBRARY_REGISTERED_VERSION_KEY in manifest:
+            registered_version = manifest[LIBRARY_REGISTERED_VERSION_KEY]
+        else:
+            # Older linked registrations recorded the package version in the link.
+            link_path = rp.get_app_libraries_path() / f"{lib_name}.json"
+            registered_version = load_json5(link_path).get("Version") if link_path.is_file() else None
+        if registered_version != source_version:
+            return False
+        logger.info("Skipping library %s (version %s, registrator %s already registered)",
+                    lib_name, source_version, registrator_version)
+        return True
+
     def _record_completed_library_registration_version(self, lib_path):
-        """Persist the version that completed full library registration."""
+        """Persist both versions after full library registration succeeds."""
         manifest_data = self.load_lib_manifest(lib_path)
+        manifest_data[LIBRARY_REGISTERED_VERSION_KEY] = self.load_package_file(lib_path).get("Version")
         manifest_data[LIBRARY_REGISTRATOR_VERSION_KEY] = current_registrator_version()
         self.save_lib_manifest(lib_path, manifest_data)
 

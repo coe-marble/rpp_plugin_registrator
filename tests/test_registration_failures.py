@@ -241,6 +241,36 @@ def test_successful_library_registration_keeps_manifest_and_source(registry, tmp
     assert (external / "plugins.json").is_file()
 
 
+@pytest.mark.parametrize(("package_version", "registrator_version", "override", "rebuild"), [
+    ("1.0.0", "0.3.0", False, False),
+    ("2.0.0", "0.3.0", False, True),
+    ("1.0.0", "0.2.0", False, True),
+    ("1.0.0", "0.3.0", True, True),
+])
+@pytest.mark.parametrize("legacy_link", [False, True])
+def test_linked_registration_compares_both_recorded_versions(
+        registry, tmp_path, monkeypatch, package_version, registrator_version, override, rebuild, legacy_link):
+    source = tmp_path / "Linked"
+    source.mkdir()
+    libraries.write_json(source / "package.json", {"Library": "Linked", "Version": package_version})
+    libraries.write_json(source / "plugins.json", {"Plugins": [], "PluginTypes": []})
+    libraries.write_json(registry.home / "libraries" / "Linked.json",
+                         {"Path": str(source), "Library": "Linked", "Version": "1.0.0"})
+    manifest = {rp.LIBRARY_REGISTRATOR_VERSION_KEY: registrator_version}
+    if not legacy_link:
+        manifest[rp.LIBRARY_REGISTERED_VERSION_KEY] = "1.0.0"
+    libraries.write_json(rp.get_app_library_manifest_path_json("Linked"), manifest)
+    monkeypatch.setattr(libraries, "current_registrator_version", lambda: "0.3.0")
+    refresh = Mock()
+    monkeypatch.setattr(registry.manager, "refresh_plugin_library", refresh)
+
+    assert registry.manager.register_plugin_library(source, link_register=True, override=override) == str(source)
+    if rebuild:
+        refresh.assert_called_once_with("Linked", build_type=None)
+    else:
+        refresh.assert_not_called()
+
+
 @pytest.mark.parametrize("returns_false", [False, True], ids=["exception", "failure-result"])
 def test_failed_unregistration_keeps_existing_registration(registry, monkeypatch, returns_false):
     registry.manager.register_plugin(registry.plugin, "TestLib")

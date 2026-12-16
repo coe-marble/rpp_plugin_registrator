@@ -169,7 +169,7 @@ def migrate_registry(manager, *, progress=print, restore_on_error=True) -> Path:
                 local_sources = types.copy_bundled_plugin_types(library_path, plan.native_sources[name])
                 for source in local_sources:
                     manager.register_plugin_type_from_source(source, name, override=True)
-                manager._record_completed_library_registration_version(name)
+                manager._record_completed_library_registration_version(library_path)
             else:
                 manager.refresh_plugin_library(name)
             progress(f"{position} Finished {name} in {monotonic() - started:.2f}s")
