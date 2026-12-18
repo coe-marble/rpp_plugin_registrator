@@ -135,6 +135,8 @@ def test_generated_adapter_client_retains_borrowed_results():
     generated = generate_methods_for_foreign_language_adapter_client(methods)
 
     assert "auto response_owner = executor_->get().retain(std::move(response));" in generated
+    assert "auto response = rpp::wait_for_rpc_response(request.send(), io.waitScope);" in generated
+    assert "auto response = request.send().wait(io_->waitScope);" in generated
     assert "Pose2D::Const(response_owner->getPose(), response_owner)" in generated
     assert "Pose2D::Const::List(response_owner->getHistory(), response_owner)" in generated
     assert "rpp::DataConst(response_owner->getPayload(), response_owner)" in generated

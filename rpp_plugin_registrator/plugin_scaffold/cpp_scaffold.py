@@ -498,10 +498,9 @@ def generate_methods_for_foreign_language_adapter_client(methods: list, lib_name
             result["Type"]["Kind"] in ("struct", "list")
             or (result["Type"]["Kind"] == "primitive" and result["Type"]["Name"] == "data")
             for result in method["Results"])
-        if return_type == "void":
-            response_handling = f"{indent}request.send().wait(io.waitScope);\n"
-        else:
-            response_handling = f"{indent}auto response = request.send().wait(io.waitScope);\n"
+        managed_wait = "rpp::wait_for_rpc_response(request.send(), io.waitScope)"
+        assignment = "" if return_type == "void" else "auto response = "
+        response_handling = f"{indent}{assignment}{managed_wait};\n"
         if borrowed_results:
             response_handling += (
                 f"{indent}auto response_owner = executor_->get().retain(std::move(response));\n")
@@ -544,7 +543,7 @@ def generate_methods_for_foreign_language_adapter_client(methods: list, lib_name
         elif len(method["Results"]) > 1:
             response_handling += f"        return std::make_tuple({', '.join(result_getters)});"
         direct_response_handling = response_handling.replace(
-            "io.waitScope", "io_->waitScope").replace(
+            managed_wait, "request.send().wait(io_->waitScope)").replace(
                 "executor_->get().retain(std::move(response))",
                 "std::make_shared<decltype(response)>(std::move(response))")
         if return_type == "void":
