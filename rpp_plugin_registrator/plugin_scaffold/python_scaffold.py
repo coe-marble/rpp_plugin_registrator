@@ -388,9 +388,12 @@ def create_adapter_client_methods_string_with_type_alisases_and_imports(
                 return await self._{method.name}_on_executor__({params_call})
             raise RuntimeError(
                 "Client is not connected. Call connect_adapter_client__() first.")
+        executor = self._component_call_executor
+        # Only async callers on the connection loop can skip the handoff.
+        if isinstance(executor, ComponentCallExecutor) and executor.owns_current_loop():
+            return await self._{method.name}_on_executor__({params_call})
         return await asyncio.wrap_future(
-            self._component_call_executor.submit(
-                self._{method.name}_on_executor__({params_call})))
+            executor.submit(self._{method.name}_on_executor__({params_call})))
 
     async {on_executor_prototype}:
         client = self._wire_client()

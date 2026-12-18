@@ -115,6 +115,23 @@ def test_generated_adapter_client_captures_noncopyable_parameters_by_reference()
     assert "executor_->get().call([this, &state]" in generated
 
 
+def test_generated_rpc_writes_preserve_copy_fallback_on_both_sides():
+    fields = [
+        {"Name": "packet", "Type": {"Kind": "struct", "Name": "Packet",
+                                    "CapnpTypeDisplayName": "bench/Packet"}},
+        {"Name": "blob", "Type": {"Kind": "primitive", "Name": "data"}},
+    ]
+    methods = [{"Name": "exchange", "Params": fields, "Results": fields}]
+    client = generate_methods_for_foreign_language_adapter_client(methods)
+    server = generate_methods_for_foreign_language_adapter_server("bench", "Endpoint", methods)
+    for code, target in ((client, "request"), (server, "context.getResults()")):
+        assert "rpp::try_write_rpc_struct" in code
+        assert "rpp::try_write_rpc_data" in code
+        assert f"{target}.adoptBlob" in code
+        assert f"{target}.setBlob" in code
+        assert f"{target}.setPacket" in code
+
+
 def test_generated_adapter_client_retains_borrowed_results():
     """Returned Cap'n Proto readers must keep their response alive for the caller."""
     pose = {

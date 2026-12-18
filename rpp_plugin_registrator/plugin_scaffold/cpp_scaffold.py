@@ -125,6 +125,19 @@ def capability_forward_declarations(methods: list, library: str) -> str:
     )
 
 
+def write_rpc_field(target: str, field: str, value: str, field_type: dict) -> str:
+    setter = f"{target}.set{field}({value});"
+    if field_type["Kind"] == "primitive" and field_type["Name"] == "data":
+        return (
+            f"if (!rpp::try_write_rpc_data({target}, {value}, "
+            f"[&](auto bytes) {{{target}.adopt{field}(kj::mv(bytes));}})) {{{setter}}}")
+    if field_type["Kind"] != "struct":
+        return setter
+    return (
+        f"if (!rpp::try_write_rpc_struct({value}, [&] {{return {target}.init{field}();}})) {{"
+        f"{setter}}}")
+
+
 def write_rpc_result(field: dict, value: str, library: str, *, with_capabilities: bool) -> str:
     wire_name = adapt_capnp_field_name(field["Name"])
     if field["Type"]["Kind"] == "interface":
@@ -133,7 +146,8 @@ def write_rpc_result(field: dict, value: str, library: str, *, with_capabilities
                 f"{export}(std::move({value}), capability_module_));}}")
     if with_capabilities:
         value = write_capability_payload(field["Type"], value)
-    return f"context.getResults().set{wire_name}({value});"
+        return f"context.getResults().set{wire_name}({value});"
+    return write_rpc_field("context.getResults()", wire_name, value, field["Type"])
 
 
 def validate_capability_signature(method: dict, *, allow_references: bool) -> None:
@@ -490,7 +504,10 @@ def generate_methods_for_foreign_language_adapter_client(methods: list, lib_name
                 continue
             elif with_capability_inputs or with_capability_results:
                 value = write_capability_payload(param["Type"], value)
-            param_setters.append(f"        request.set{capnp_field_name}({value});")
+                param_setters.append(f"        request.set{capnp_field_name}({value});")
+            else:
+                param_setters.append(indent + write_rpc_field(
+                    "request", capnp_field_name, value, param["Type"]))
 
         param_setters = "\n".join(param_setters)
         result_getters = []
